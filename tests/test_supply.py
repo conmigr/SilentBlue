@@ -44,7 +44,10 @@ def test_every_rule_vector_matches_its_score():
         assert cvss_for(rule_id, "low") == (score, vector)
     for severity, (score, vector) in _BY_SEVERITY.items():
         assert cvss_v3_score(vector) == score
-        assert cvss_for("unlisted-rule", severity) == (score, vector)
+        if severity == "medium":
+            assert cvss_for("unlisted-rule", severity) is None
+        else:
+            assert cvss_for("unlisted-rule", severity) == (score, vector)
 
 
 def test_exact_pins_stay_quiet_and_ranges_are_flagged(tmp_path):
@@ -192,6 +195,7 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
     monkeypatch.setattr("silentblue.supply.load_ca", lambda repo: (True, "ok"))
     repo = workspace["repo"]
     (repo / "requirements.txt").write_text("requests==2.32.3\n", encoding="utf-8")
+    (repo / "app.py").write_text("import requests\n", encoding="utf-8")
 
     def fetch(payload, _context):
         assert payload["queries"][0]["package"] == {"name": "requests", "ecosystem": "PyPI"}
@@ -235,9 +239,9 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
     assert report["schema_version"] == "1.1"
     assert report["advisories"] == "queried"
     vulns = [item for item in report["findings"] if item["rule_id"] == "dependency-vulnerable"]
-    assert len(vulns) == 2
-    assert len({item["case_id"] for item in vulns}) == 2
-    first = next(item for item in vulns if item["advisory_id"] == "GHSA-aaaa-bbbb-cccc")
+    assert len(vulns) == 1
+    first = vulns[0]
+    assert first["advisory_ids"] == ["GHSA-aaaa-bbbb-cccc", "GHSA-dddd-eeee-ffff"]
     assert first["cvss_score"] == 9.8
     assert first["cvss_vector"] == _VECTOR
     assert first["cvss_version"] == "3.1"
@@ -253,10 +257,11 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
     assert "python -m pip install -r requirements.txt" in first["remediation"]
     assert "Do not add a proof-of-concept" in first["remediation"]
     assert "not 2.32.3" in first["remediation"]
-    second = next(item for item in vulns if item["advisory_id"] == "GHSA-dddd-eeee-ffff")
-    assert second["component"]["fixed_version"] == ""
-    assert "does not name a fixed version" in second["remediation"]
-    assert "Do not guess a version" in second["remediation"]
+    assert "does not name a fixed version" in first["remediation"]
+    assert "The advisory data is missing a patched version" in first["remediation"]
+    assert "Do not guess a version" in first["remediation"]
+    assert "Do not delete requests" in first["remediation"]
+    assert "Remove requests" not in first["remediation"]
 
     def fail(_payload, _context):
         raise OSError("down")
@@ -316,6 +321,7 @@ def test_opening_scan_keeps_osv_rows_when_the_packages_match(workspace, monkeypa
     monkeypatch.setattr("silentblue.supply.load_ca", lambda repo: (True, "ok"))
     repo = workspace["repo"]
     (repo / "requirements.txt").write_text("requests==2.32.3\n", encoding="utf-8")
+    (repo / "app.py").write_text("import requests\n", encoding="utf-8")
     queried = run_scan(
         repo=repo,
         state_dir=workspace["state"],
@@ -354,6 +360,7 @@ def test_opening_scan_drops_osv_rows_when_the_packages_change(workspace, monkeyp
     monkeypatch.setattr("silentblue.supply.load_ca", lambda repo: (True, "ok"))
     repo = workspace["repo"]
     (repo / "requirements.txt").write_text("requests==2.32.3\n", encoding="utf-8")
+    (repo / "app.py").write_text("import requests\n", encoding="utf-8")
     run_scan(
         repo=repo,
         state_dir=workspace["state"],
@@ -378,6 +385,7 @@ def test_opening_scan_drops_osv_rows_when_the_package_set_was_not_recorded(works
     monkeypatch.setattr("silentblue.supply.load_ca", lambda repo: (True, "ok"))
     repo = workspace["repo"]
     (repo / "requirements.txt").write_text("requests==2.32.3\n", encoding="utf-8")
+    (repo / "app.py").write_text("import requests\n", encoding="utf-8")
     run_scan(
         repo=repo,
         state_dir=workspace["state"],

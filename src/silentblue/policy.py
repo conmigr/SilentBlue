@@ -46,8 +46,10 @@ def review_patch(
     replacement: str,
     line_count: int,
     original_span: str,
+    rule_id: str = "",
+    repo_text: str = "",
 ) -> PatchReview:
-    """Accept a same-file repair that keeps controls on and keeps tests."""
+    """Accept a same-file repair that still runs and keeps the control."""
 
     review = PatchReview(False, "", start_line, end_line, replacement)
     if _normalize(proposed_file) != _normalize(finding_file):
@@ -58,10 +60,18 @@ def review_patch(
         return _refused(review, "too_large")
     if "\0" in replacement:
         return _refused(review, "unsafe")
+    if not replacement.strip():
+        return _refused(review, "empty")
     if any(pattern.search(replacement) for pattern in _CONTROL_OFF):
         return _refused(review, "control_disabled")
     if _drops_test(finding_file, original_span, replacement):
         return _refused(review, "deletes_test")
+    if rule_id == "sql-unparameterized" and _sql_bind_missing(original_span, replacement):
+        return _refused(review, "bind_not_passed")
+    if _new_variable(original_span, replacement, repo_text):
+        return _refused(review, "missing_variable")
+    if _drops_call(original_span, replacement):
+        return _refused(review, "drops_call")
     return PatchReview(True, "", start_line, end_line, replacement)
 
 
@@ -89,6 +99,46 @@ def _drops_test(relative: str, original: str, replacement: str) -> bool:
     if _is_test_path(relative) and original.strip() and not replacement.strip():
         return True
     return False
+
+
+def _sql_bind_missing(original: str, replacement: str) -> bool:
+    """A params variable that the execute call does not receive is not a fix."""
+
+    if "execute" not in original.lower() and "query" not in original.lower():
+        return False
+    if re.search(r"(?i)\bparams\s*=", replacement) and re.search(
+        r"(?i)\.(?:execute|query)\s*\(\s*[^,)]+\)", replacement
+    ):
+        return True
+    if re.search(r"""(?i)\.(?:execute|query)\s*\([^)]*\+""", replacement):
+        return True
+    return False
+
+
+def _new_variable(original: str, replacement: str, repo_text: str) -> bool:
+    """A variable the project never sets makes the real run raise KeyError."""
+
+    for match in _ENV_NAME.finditer(replacement):
+        name = next((group for group in match.groups() if group), "")
+        if not name and "ENV_FILE_PATH" in match.group(0):
+            name = "ENV_FILE_PATH"
+        if not name:
+            continue
+        if name in original or (repo_text and name in repo_text):
+            continue
+        return True
+    return False
+
+
+def _drops_call(original: str, replacement: str) -> bool:
+    had = re.search(r"(?i)\.(?:execute|query)\s*\(", original) is not None
+    keeps = re.search(r"(?i)\.(?:execute|query)\s*\(", replacement) is not None
+    return had and not keeps
+
+
+_ENV_NAME = re.compile(
+    r"""(?i)(?:ENV_FILE_PATH|os\.environ\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]|os\.getenv\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"])"""
+)
 
 
 def _is_test_path(relative: str) -> bool:

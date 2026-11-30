@@ -38,15 +38,30 @@ from silentblue.runtime import StageContext
 logger = logging.getLogger(__name__)
 
 _SYSTEM = (
-    "You are a defensive security engineer for Silent Blue. "
-    "Propose a minimal source change that puts the missing control in place. "
-    "The replacement is the repaired source for those lines. "
+    "You are a developer harness for Silent Blue. "
+    "Review one finding before you recommend a change. "
+    "Say whether the pattern is real on this runtime path. "
+    "Say what a real run does if the change is applied: the same query results, the same credentials, "
+    "or a crash, an empty result, or a missing variable. "
+    "Recommend a replacement only when that change is viable. "
+    "A viable SQL change passes the new bind parameter into execute. "
+    "Building params and leaving the old call is not viable. "
+    "A viable credential change keeps the existing file. "
+    "load_dotenv() takes an explicit path to the repository .env. "
+    "Do not require a variable the project never sets. "
+    "If the fix would break the run, set viable to false, leave replacement empty, and say what would break. "
     "Do not include a proof of concept, a payload, or a comment that shows how to trigger the flaw. "
     "Edit only the file you were shown. "
     "Keep tests in place. "
     "Keep security controls enabled. "
     "Return one JSON object and nothing else."
 )
+_REFUSAL = {
+    "bind_not_passed": "The patch does not pass the new parameter into execute. That is not a viable fix.",
+    "missing_variable": "The patch requires a variable this project never sets. A real run would raise.",
+    "drops_call": "The patch removes the call. A real run would lose the result.",
+    "empty": "The patch is empty, so a real run would lose the current behavior.",
+}
 _ELIGIBLE = {"confirmed", "detector"}
 _MAX_STORED = 8000
 
@@ -54,11 +69,14 @@ _MAX_STORED = 8000
 class _PatchDraft(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    valid: bool = True
+    viable: bool = True
+    impact: str = ""
     summary: str = ""
     file: str = ""
-    start_line: int
-    end_line: int
-    replacement: str
+    start_line: int = 1
+    end_line: int = 1
+    replacement: str = ""
 
 
 def run_remediate(
@@ -269,17 +287,29 @@ def _draft_case(
         f"Gap: {finding.title} at {finding.file}:{finding.line}\n"
         + (f"Threat model: {finding.threat_note}\n" if finding.threat_note else "")
         + f"Rule: {finding.rule_id}\n"
+        + f"Verdict: {finding.verdict}\n"
         + f"Source line: {finding.snippet}\n\n"
         + f"## {finding.file}\n{window}\n\n"
-        + 'Return JSON {"summary": "...", "file": "", "start_line": 1, "end_line": 1, "replacement": "..."}. '
+        + "Return JSON with valid, viable, impact, summary, file, start_line, end_line, and replacement. "
+        + "valid is true when the pattern is real on this path. "
+        + "viable is true only when the replacement keeps a real run working. "
+        + "impact is what changes for that run. "
         + "start_line and end_line are inclusive line numbers from this file. "
-        + "replacement is the new text for that range. "
+        + "replacement is the new text for that range, or empty when the change is not viable. "
         + f"The only file you may change is {finding.file}."
     )
     parsed = ask_json(ctx, _SYSTEM, user, _PatchDraft)
     if not isinstance(parsed, _PatchDraft):
         reason = "budget" if ctx.budget_exhausted else "unparseable"
         return RemediationCase(**base, status="refused", refusal=reason)
+    summary = _direction(parsed.impact, parsed.summary)
+    if not parsed.valid or not parsed.viable:
+        return RemediationCase(
+            **base,
+            status="refused",
+            refusal="not_viable",
+            summary=summary or "The pattern is real, but this change is not a viable fix.",
+        )
     original = span(lines, parsed.start_line, parsed.end_line)
     review = review_patch(
         finding_file=finding.file,
@@ -289,17 +319,29 @@ def _draft_case(
         replacement=parsed.replacement,
         line_count=len(lines),
         original_span=original,
+        rule_id=finding.rule_id,
+        repo_text=_repo_text(repo),
     )
+    if not review.ok:
+        summary = _direction(_REFUSAL.get(review.refusal, review.refusal), summary)
     return RemediationCase(
         **base,
         status="proposed" if review.ok else "refused",
         refusal=review.refusal,
-        summary=redact(parsed.summary.strip())[:400],
+        summary=summary,
         start_line=review.start_line,
         end_line=review.end_line,
         current=redact(original)[:2000],
         replacement=review.replacement if review.ok else redact(review.replacement)[:_MAX_STORED],
     )
+
+
+def _direction(impact: str, summary: str) -> str:
+    lead = redact(impact.strip())
+    body = redact(summary.strip())
+    if lead and lead not in body:
+        body = f"{lead} {body}".strip()
+    return body[:400]
 
 
 def _accepted(repo: Path) -> set[str]:
@@ -312,6 +354,26 @@ def _accepted(repo: Path) -> set[str]:
     if not resolved.is_dir() or is_within(repo, resolved):
         return set()
     return accepted_case_ids(resolved, repo)
+
+
+def _repo_text(repo: Path) -> str:
+    chunks: list[str] = []
+    total = 0
+    skip = {".git", "security-scan", "security-remediation", ".venv", "venv", "node_modules"}
+    for path in repo.rglob("*"):
+        if not path.is_file() or any(part in skip for part in path.parts):
+            continue
+        try:
+            if path.stat().st_size > 200_000:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        chunks.append(text)
+        total += len(text)
+        if total > 1_000_000:
+            break
+    return "\n".join(chunks)
 
 
 def _window(lines: list[str], line: int, max_bytes: int) -> str:

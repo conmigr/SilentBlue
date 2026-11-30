@@ -40,7 +40,12 @@ def _scan(workspace, source: str, replies: list[str], name: str = "app.py"):
 
 
 def test_confirmed_gap_carries_playbook_line_and_verdict(workspace):
-    source = 'def read_user(conn, name):\n    conn.execute("SELECT " + name)\n'
+    source = (
+        "def read_user(conn, name):\n"
+        '    conn.execute("SELECT " + name)\n'
+        "def view(request, conn):\n"
+        '    read_user(conn, request.args.get("name"))\n'
+    )
     result, client = _scan(
         workspace,
         source,
@@ -91,7 +96,12 @@ def test_confirmed_gap_carries_playbook_line_and_verdict(workspace):
 
 
 def test_bad_line_is_dropped(workspace):
-    source = 'def read_user(conn, name):\n    conn.execute("SELECT " + name)\n'
+    source = (
+        "def read_user(conn, name):\n"
+        '    conn.execute("SELECT " + name)\n'
+        "def view(request, conn):\n"
+        '    read_user(conn, request.args.get("name"))\n'
+    )
     result, _client = _scan(
         workspace,
         source,

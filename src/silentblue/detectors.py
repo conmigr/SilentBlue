@@ -104,7 +104,9 @@ _SECRET_REMEDIATION = (
 _SQL_REMEDIATION = (
     "Make the SQL statement a constant. Pass caller values only in the driver's parameter "
     "argument, for example cursor.execute(sql, params) or the equivalent bind call. "
-    "An f-string or concatenation that builds the statement is still the statement, even when a parameter tuple is also present."
+    "A snippet that builds params and leaves the old call is not a fix. "
+    "An f-string or concatenation that builds the statement is still the statement, even when a parameter tuple is also present. "
+    "A real run returns the same rows when the bound values are the values the old statement concatenated."
 )
 _SHELL_REMEDIATION = (
     "Pass the program and its arguments as a list. In Python use subprocess.run([program, arg], shell=False). "

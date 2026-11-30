@@ -176,7 +176,7 @@ python -m silentblue remediate --repo C:\path\to\repo
 python -m silentblue validate --repo C:\path\to\repo
 ```
 
-`remediate` writes `<repo>/security-remediation/<case_id>.json` for each gap whose verdict is `detector` or `confirmed`. Source stays unchanged. Add `--fix` only when you want an accepted patch applied. `validate` records a verdict from a read-only review and leaves source unchanged. Both need the API key.
+`remediate` writes `<repo>/security-remediation/<case_id>.json` for each gap whose verdict is `detector` or `confirmed`. The model reviews the finding the way a developer would: whether the pattern is real on this path, and what a real run does if the change is applied. A case is proposed only when that change is viable. A patch that would crash, drop the result, leave the old call in place, or require a variable the project never sets is refused, and the case says why. Source stays unchanged. Add `--fix` only when you want an accepted patch applied. `validate` records a verdict from a read-only review and leaves source unchanged. Both need the API key.
 
 Accept the threat model from the prompt. A later one-shot `scan` or `scan --profile assess` uses that acceptance and does not ask again. One-shot commands do not open the prompt.
 

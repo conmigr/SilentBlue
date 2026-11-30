@@ -31,6 +31,7 @@ from silentblue.models import (
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.scope import is_source_path
 from silentblue.redact import configure_logging, redact
+from silentblue.reach import product_gap
 from silentblue.report import build_report, write_report
 from silentblue.runtime import StageContext
 from silentblue.stages import STAGE_RUNNERS
@@ -454,7 +455,7 @@ def _release_gate(report: FinalReport) -> str:
     reasons: list[str] = []
     if report.metrics.model_review == "incomplete":
         reasons.append("model review incomplete")
-    product = sum(1 for finding in report.findings if finding.role == "product")
+    product = sum(1 for finding in report.findings if product_gap(finding))
     if product:
         noun = "product gap" if product == 1 else "product gaps"
         reasons.append(f"{product} {noun}")

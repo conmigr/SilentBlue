@@ -20,7 +20,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from silentblue.models import ComponentDetail, FinalReport, Finding, RunState, ScopeResult
+from silentblue.models import ComponentDetail, DroppedFinding, FinalReport, Finding, RunState, ScopeResult
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.redact import redact
 from silentblue.repair import choose_fixed, upgrade_remediation
@@ -150,7 +150,7 @@ def offline_findings(repo: Path, scope: ScopeResult) -> list[Finding]:
 
 
 def apply_advisories(state: RunState, *, fetch=None) -> RunState:
-    """Append one finding per OSV id for pinned PyPI and npm packages."""
+    """Append one finding per dependency line for pinned PyPI and npm packages."""
 
     if state.scope is None:
         return state
@@ -204,11 +204,16 @@ def apply_advisories(state: RunState, *, fetch=None) -> RunState:
             }
         )
     findings = list(state.findings)
+    dropped = list(state.dropped)
+    pins = _exact_pins(root, state.scope)
     for package, document in documents:
-        findings.extend(_findings_for(package, document))
+        opened, cleared = _findings_for(package, document, pins)
+        findings.extend(opened)
+        dropped.extend(cleared)
     return state.model_copy(
         update={
             "findings": findings,
+            "dropped": dropped,
             "advisories": "queried",
             "advisory_note": "",
             "advisory_fingerprint": fingerprint,
@@ -426,11 +431,18 @@ _BY_RULE: dict[str, tuple[float, str]] = {
 }
 
 
-def cvss_for(rule_id: str, severity: str) -> tuple[float, str]:
-    """Return a CVSS v3.1 score and vector for a control-gap rule."""
+def cvss_for(rule_id: str, severity: str) -> tuple[float, str] | None:
+    """Return a CVSS v3.1 score and vector for a rule that has its own vector.
 
-    chosen = _BY_RULE.get(rule_id) or _BY_SEVERITY.get(severity) or _BY_SEVERITY["medium"]
-    return chosen
+    A generic medium 5.3 is not a score. Severity alone does not invent one.
+    """
+
+    chosen = _BY_RULE.get(rule_id)
+    if chosen is not None:
+        return chosen
+    if severity == "medium":
+        return None
+    return _BY_SEVERITY.get(severity)
 
 
 def cvss_v3_score(vector: str) -> float | None:
@@ -925,11 +937,19 @@ def _batches(packages: list[_Package], fetch, context: ssl.SSLContext) -> list[t
     return paired
 
 
-def _findings_for(package: _Package, result: dict) -> list[Finding]:
+def _findings_for(
+    package: _Package,
+    result: dict,
+    pins: dict[str, list[tuple[str, str]]],
+) -> tuple[list[Finding], list[DroppedFinding]]:
+    """One open finding for the line. Advisories on that line are listed under it."""
+
     vulns = result.get("vulns") or []
     if not isinstance(vulns, list):
-        return []
-    findings: list[Finding] = []
+        return [], []
+    open_rows: list[tuple[str, str, float | None, str, str, str, str]] = []
+    cleared: list[DroppedFinding] = []
+    summaries: list[str] = []
     for vuln in vulns:
         if not isinstance(vuln, dict):
             continue
@@ -937,61 +957,113 @@ def _findings_for(package: _Package, result: dict) -> list[Finding]:
         if not advisory_id:
             continue
         score, vector, version = _best_cvss(vuln)
-        severity, confidence = _rank(score)
         summary = str(vuln.get("summary") or "An advisory names this version.").strip()
         if len(summary) > 400:
             summary = summary[:400]
-        aliases = [str(item) for item in (vuln.get("aliases") or []) if isinstance(item, str)]
-        alias_text = f" Aliases: {', '.join(aliases[:6])}." if aliases else ""
-        relationship = {True: "direct", False: "transitive"}.get(package.direct, "")
-        relation = {"direct": " Direct dependency.", "transitive": " Transitive dependency."}.get(
-            relationship, ""
-        )
         fixes = _fixed_versions(vuln, package)
         fixed, reason = choose_fixed(package.version, fixes)
-        component = ComponentDetail(
-            ecosystem=package.ecosystem,
-            name=package.name,
-            version=package.version,
-            purl=_purl(package),
-            fixed_version=fixed,
-            relationship=relationship,  # type: ignore[arg-type]
-        )
-        remediation = upgrade_remediation(
+        if reason == "not-newer" or _pinned_clear(package, fixes, pins):
+            cleared.append(
+                DroppedFinding(
+                    rule_id="dependency-vulnerable",
+                    file=package.file,
+                    line=package.line,
+                    reason="already_clear",
+                )
+            )
+            continue
+        open_rows.append((advisory_id, summary, score, vector, version, fixed, reason))
+        summaries.append(summary)
+    if not open_rows:
+        return [], cleared
+    open_rows.sort(key=lambda item: (-(item[2] if item[2] is not None else -1), item[0]))
+    advisory_id, _summary, score, vector, version, fixed, reason = open_rows[0]
+    ids = [item[0] for item in open_rows]
+    severity, confidence = _rank(score)
+    relationship = {True: "direct", False: "transitive"}.get(package.direct, "")
+    relation = {"direct": " Direct dependency.", "transitive": " Transitive dependency."}.get(
+        relationship, ""
+    )
+    listed = ", ".join(ids)
+    component = ComponentDetail(
+        ecosystem=package.ecosystem,
+        name=package.name,
+        version=package.version,
+        purl=_purl(package),
+        fixed_version=fixed,
+        relationship=relationship,  # type: ignore[arg-type]
+    )
+    notes = [
+        upgrade_remediation(
             ecosystem=package.ecosystem,
             name=package.name,
             version=package.version,
             file=package.file,
             line=package.line,
-            advisory_id=advisory_id,
-            fixed=fixed,
-            reason=reason,
-            fixes=fixes,
+            advisory_id=item[0],
+            fixed=item[5],
+            reason=item[6],
+            fixes=[item[5]] if item[5] else [],
             direct=package.direct,
         )
-        findings.append(
-            Finding(
-                rule_id="dependency-vulnerable",
-                control_family=_OSV_FAMILY,
-                severity=severity,  # type: ignore[arg-type]
-                title=f"{package.name} {package.version} is named by {advisory_id}",
-                file=package.file,
-                line=package.line,
-                description=(
-                    f"{advisory_id} affects {package.ecosystem} package {package.name} "
-                    f"{package.version}.{alias_text} {summary}{relation}"
-                ),
-                remediation=remediation,
-                snippet=_snippet(package.text),
-                confidence=confidence,
-                cvss_score=score,
-                cvss_vector=vector,
-                cvss_version=version,
-                advisory_id=advisory_id,
-                component=component,
-            )
-        )
-    return findings
+        for item in open_rows
+    ]
+    finding = Finding(
+        rule_id="dependency-vulnerable",
+        control_family=_OSV_FAMILY,
+        severity=severity,  # type: ignore[arg-type]
+        title=f"{package.name} {package.version} is named by {listed}",
+        file=package.file,
+        line=package.line,
+        description=(
+            f"{listed} affect {package.ecosystem} package {package.name} "
+            f"{package.version}. {' '.join(summaries)}{relation}"
+        ),
+        remediation="\n\n".join(notes),
+        snippet=_snippet(package.text),
+        confidence=confidence,
+        cvss_score=score,
+        cvss_vector=vector,
+        cvss_version=version,
+        advisory_id=advisory_id,
+        advisory_ids=ids,
+        component=component,
+    )
+    return [finding], cleared
+
+
+def _exact_pins(repo: Path, scope: ScopeResult) -> dict[str, list[tuple[str, str]]]:
+    pins: dict[str, list[tuple[str, str]]] = {}
+    for item in scope.files:
+        base = item.path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if not (base.startswith("requirements") or base == "constraints.txt"):
+            continue
+        path = repo / item.path
+        text = _read(path)
+        if text is None:
+            continue
+        for raw in text.splitlines():
+            body = raw.split("#", 1)[0].split(";", 1)[0].strip()
+            if "==" not in body:
+                continue
+            name, version = body.split("==", 1)
+            name = name.split("[", 1)[0].strip().lower()
+            version = version.strip()
+            if name and version:
+                pins.setdefault(name, []).append((item.path, version))
+    return pins
+
+
+def _pinned_clear(package: _Package, fixes: list[str], pins: dict[str, list[tuple[str, str]]]) -> bool:
+    if not fixes:
+        return False
+    for file, version in pins.get(package.name.lower(), []):
+        if file == package.file:
+            continue
+        _chosen, reason = choose_fixed(version, fixes)
+        if reason == "not-newer":
+            return True
+    return False
 
 
 def _best_cvss(vuln: dict) -> tuple[float | None, str, str]:

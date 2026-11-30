@@ -39,7 +39,10 @@ def test_a_specimen_passes_the_gate_and_a_product_gap_does_not(workspace):
     assert "release gate:" not in specimen.message
 
     (workspace["repo"] / "app.py").write_text(
-        'def read(conn, name):\n    conn.execute("SELECT " + name)\n',
+        "def read(conn, name):\n"
+        '    conn.execute("SELECT " + name)\n'
+        "def view(request, conn):\n"
+        '    read(conn, request.args.get("name"))\n',
         encoding="utf-8",
     )
     product = run_scan(
@@ -50,6 +53,36 @@ def test_a_specimen_passes_the_gate_and_a_product_gap_does_not(workspace):
     assert product.exit_code == 1
     assert "release gate:" in product.message
     assert "product gap" in product.message
+
+
+def test_a_constant_caller_is_not_a_network_score(workspace):
+    (workspace["repo"] / "app.py").write_text(
+        "def read(conn, name):\n"
+        '    conn.execute("SELECT " + name)\n'
+        "def main(conn):\n"
+        '    read(conn, "ada")\n',
+        encoding="utf-8",
+    )
+    (workspace["repo"] / "tests").mkdir()
+    (workspace["repo"] / "tests" / "test_app.py").write_text(
+        'def test_one(conn, name):\n    conn.execute("SELECT " + name)\n',
+        encoding="utf-8",
+    )
+    result = run_scan(
+        repo=workspace["repo"],
+        state_dir=workspace["state"],
+        manifest_dir=workspace["manifests"],
+    )
+    assert result.exit_code == 0
+    report = __import__("json").loads(
+        (workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
+    )
+    product = next(item for item in report["findings"] if item["file"] == "app.py")
+    assert product["verdict"] == "exploitability"
+    assert product["cvss_score"] is None
+    test_row = next(item for item in report["findings"] if item["file"].startswith("tests/"))
+    assert test_row["verdict"] == "hygiene"
+    assert test_row["cvss_score"] is None
 
 
 def test_roles_follow_the_path():
