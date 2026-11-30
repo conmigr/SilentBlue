@@ -107,8 +107,12 @@ def test_full_scan_reports_agree_and_redact(workspace):
     reported = findings["findings"]
     for index, item in enumerate(reported, start=1):
         assert item["number"] == index
-        assert item["cvss_vector"].startswith("CVSS:3.1/")
-        assert item["cvss_score"] is not None
+        if item["verdict"] in {"hygiene", "exploitability"}:
+            assert item["cvss_score"] is None
+            assert item["cvss_vector"] == ""
+        else:
+            assert item["cvss_vector"].startswith("CVSS:3.1/")
+            assert item["cvss_score"] is not None
         assert item["component"]["name"] == item["file"]
     assert "\n## rep-1" in markdown
     assert "**CVSS:**" in markdown

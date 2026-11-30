@@ -88,18 +88,15 @@ def upgrade_remediation(
         return (
             f"{lead}\n\n"
             f"{advisory_id} names these fixed versions for {name}: {named}. "
-            f"None of them compares as newer than {version}, so do not pin a lower version as the repair. "
-            f"Remove {name} or move to a release {advisory_id} does not list as affected, then refresh {file}. "
-            f"{relation} {_SAFETY}"
+            f"{version} is already outside that range. The finding is already clear. "
+            f"Do not delete {name}. {relation} {_SAFETY}"
         )
     if not fixed:
         return (
             f"{lead}\n\n"
             f"{advisory_id} does not name a fixed version for {ecosystem} {name} {version}. "
-            f"Do not guess a version. Do not keep {version}. "
-            f"Remove {name} or move to a release {advisory_id} does not list as affected, then refresh {file}. "
-            f"Confirm the resolved version is outside the affected range. "
-            f"{relation} {_SAFETY}"
+            f"The advisory data is missing a patched version. Do not guess a version. "
+            f"Do not delete {name}. {relation} {_SAFETY}"
         )
     caution = ""
     if reason == "unordered":

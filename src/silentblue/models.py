@@ -20,6 +20,9 @@ Verdict = Literal[
     "imported",
     "declared",
     "observed",
+    "hygiene",
+    "exploitability",
+    "already_clear",
 ]
 
 CASE_ID = re.compile(r"sb1_[0-9a-f]{32}")
@@ -90,6 +93,7 @@ class Finding(BaseModel):
     cvss_vector: str = ""
     cvss_version: str = ""
     advisory_id: str = ""
+    advisory_ids: list[str] = Field(default_factory=list)
     component: ComponentDetail | None = None
     role: Literal["", "product", "test", "specimen", "docs"] = ""
     owner_confirm: Literal["", "recorded", "stale"] = ""

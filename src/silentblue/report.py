@@ -27,6 +27,7 @@ from silentblue.confirm import confirm_status, line_hash
 from silentblue.roles import path_role
 from silentblue.scanledger import ledger_from_state
 from silentblue.redact import redact
+from silentblue.reach import apply_reach, product_gap
 from silentblue.repair import APPLY_MARK, apply_note
 from silentblue.playbooks import why_it_matters
 
@@ -49,6 +50,9 @@ def build_report(
     """Build the typed report. Case ids exist before any artifact is written."""
 
     findings = state.findings
+    scope_paths = [item.path for item in state.scope.files] if state.scope is not None else []
+    findings, reach_dropped = apply_reach(Path(state.repo), findings, scope_paths)
+    dropped = [*state.dropped, *reach_dropped]
     if any(not finding.case_id for finding in findings):
         findings = prioritize(findings)
     findings = [_redact_finding(finding) for finding in findings]
@@ -59,6 +63,8 @@ def build_report(
     findings = [_present(finding, index) for index, finding in enumerate(findings, start=1)]
     findings = [_annotate(finding, Path(state.repo), directory) for finding in findings]
     metrics = _metrics(state, findings)
+    if len(dropped) != metrics.dropped:
+        metrics = metrics.model_copy(update={"dropped": len(dropped)})
     hollow = _hollow(state, stages, len(findings))
     stamp = generated_at or _now()
     cost = (
@@ -151,7 +157,7 @@ def build_report(
         metrics=metrics,
         coverage=coverage if coverage.rows or coverage.unread else None,
         findings=findings,
-        dropped=state.dropped,
+        dropped=dropped,
     )
 
 
@@ -372,7 +378,7 @@ def _annotate(finding: Finding, repo: Path, state_dir: Path) -> Finding:
 
 
 def _product_phrase(findings: list[Finding]) -> str:
-    count = sum(1 for finding in findings if finding.role in {"", "product"})
+    count = sum(1 for finding in findings if product_gap(finding))
     noun = "product gap" if count == 1 else "product gaps"
     return f"{count} {noun}"
 
@@ -398,13 +404,21 @@ def _present(finding: Finding, number: int) -> Finding:
 
     from silentblue.supply import cvss_for
 
-    if finding.cvss_score is not None and finding.cvss_vector:
+    if finding.verdict in {"hygiene", "exploitability"}:
+        score = None
+        vector = ""
+        version = ""
+    elif finding.cvss_score is not None and finding.cvss_vector:
         score = finding.cvss_score
         vector = finding.cvss_vector
         version = finding.cvss_version or "3.1"
     else:
-        score, vector = cvss_for(finding.rule_id, finding.severity)
-        version = "3.1"
+        chosen = cvss_for(finding.rule_id, finding.severity)
+        if chosen is None:
+            score, vector, version = None, "", ""
+        else:
+            score, vector = chosen
+            version = "3.1"
     component = finding.component or ComponentDetail(
         ecosystem="file",
         name=finding.file,
@@ -412,7 +426,7 @@ def _present(finding: Finding, number: int) -> Finding:
         purl=finding.file,
     )
     remediation = finding.remediation
-    if APPLY_MARK not in remediation:
+    if finding.verdict not in {"hygiene", "exploitability"} and APPLY_MARK not in remediation:
         remediation = apply_note(finding.file, finding.line, remediation, origin=finding.origin)
     return finding.model_copy(
         update={

@@ -121,12 +121,12 @@ def test_host_downgrades_fixed_when_the_detector_still_matches(workspace):
         client=RecordingClient(_votes("fixed")),
     )
     assert result.exit_code == 0
-    assert list(result.verdicts.values()) == ["partial"]
+    assert list(result.verdicts.values()) == ["skipped"]
     assert source.read_bytes() == before
     case = json.loads(next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
-    assert case["validation"]["verdict"] == "partial"
-    assert case["validation"]["detector_cleared"] is False
-    assert "detector still reports" in case["validation"]["reason"]
+    assert case["status"] == "refused"
+    assert case["refusal"] == "bind_not_passed"
+    assert case["validation"]["verdict"] == "skipped"
 
 
 def test_refused_case_is_skipped_without_a_model_call(workspace):

@@ -474,7 +474,10 @@ def _facts(finding: Finding) -> str:
         parts.append(f"The playbook is {finding.playbook}.")
     if finding.category:
         parts.append(f"The category is {finding.category}.")
-    if finding.advisory_id:
+    ids = finding.advisory_ids or ([finding.advisory_id] if finding.advisory_id else [])
+    if len(ids) > 1:
+        parts.append(f"The advisories are {', '.join(ids)}.")
+    elif finding.advisory_id:
         parts.append(f"The advisory is {finding.advisory_id}.")
     component = finding.component
     if component is not None and component.purl.startswith("pkg:"):

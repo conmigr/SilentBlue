@@ -93,6 +93,28 @@ def test_policy_accepts_a_same_file_repair():
     )
     assert review.ok
     assert review.refusal == ""
+    bound = review_patch(
+        finding_file="app.py",
+        proposed_file="app.py",
+        start_line=1,
+        end_line=2,
+        replacement='params = (name,)\nconn.execute("SELECT " + name)',
+        line_count=2,
+        original_span='conn.execute("SELECT " + name)',
+        rule_id="sql-unparameterized",
+    )
+    assert bound.refusal == "bind_not_passed"
+    missing = review_patch(
+        finding_file="app.py",
+        proposed_file="app.py",
+        start_line=1,
+        end_line=1,
+        replacement='load_dotenv(os.environ["ENV_FILE_PATH"])',
+        line_count=1,
+        original_span="load_dotenv()",
+        repo_text="load_dotenv()\n",
+    )
+    assert missing.refusal == "missing_variable"
 
 
 def test_policy_refuses_another_file_a_disabled_control_and_a_deleted_test():
@@ -168,6 +190,33 @@ def test_report_only_writes_the_case_and_leaves_source(workspace):
     manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
     assert manifest["command"] == "remediate"
     assert manifest["model_calls"] == 1
+
+
+def test_a_change_that_would_break_the_run_is_not_recommended(workspace):
+    _scan(workspace)
+    result, _client = _remediate(
+        workspace,
+        [
+            {
+                "valid": True,
+                "viable": False,
+                "impact": "The pattern is real, but this change would return no rows.",
+                "summary": "Leave the call.",
+                "start_line": 2,
+                "end_line": 2,
+                "replacement": 'conn.execute("SELECT " + name)',
+            }
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.refused_count == 1
+    case = json.loads(
+        next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8")
+    )
+    assert case["status"] == "refused"
+    assert case["refusal"] == "not_viable"
+    assert case["replacement"] == ""
+    assert "return no rows" in case["summary"]
 
 
 def test_fix_mode_applies_an_accepted_patch(workspace):
