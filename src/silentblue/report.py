@@ -29,7 +29,7 @@ from silentblue.scanledger import ledger_from_state
 from silentblue.redact import redact
 from silentblue.reach import apply_reach, product_gap
 from silentblue.repair import APPLY_MARK, apply_note
-from silentblue.playbooks import why_it_matters
+from silentblue.titles import specific_title
 
 _LEVEL = {
     "critical": "error",
@@ -232,7 +232,9 @@ def render_sarif(report: FinalReport) -> dict:
                     "properties": {"controlFamily": finding.control_family},
                 }
             )
-        _why, _impact = why_it_matters(finding.control_family)
+        from silentblue.reading import matter
+
+        _why, _impact = matter(finding)
         result: dict = {
             "ruleId": finding.rule_id,
             "level": _LEVEL[finding.severity],
@@ -404,7 +406,7 @@ def _present(finding: Finding, number: int) -> Finding:
 
     from silentblue.supply import cvss_for
 
-    if finding.verdict in {"hygiene", "exploitability"}:
+    if finding.verdict in {"hygiene", "latent"}:
         score = None
         vector = ""
         version = ""
@@ -426,11 +428,22 @@ def _present(finding: Finding, number: int) -> Finding:
         purl=finding.file,
     )
     remediation = finding.remediation
-    if finding.verdict not in {"hygiene", "exploitability"} and APPLY_MARK not in remediation:
+    if (
+        finding.verdict not in {"hygiene", "latent"}
+        and not remediation.startswith("No safe patch.")
+        and APPLY_MARK not in remediation
+    ):
         remediation = apply_note(finding.file, finding.line, remediation, origin=finding.origin)
+    title = specific_title(
+        finding.title,
+        rule_id=finding.rule_id,
+        file=finding.file,
+        description=finding.description,
+    )
     return finding.model_copy(
         update={
             "number": number,
+            "title": title,
             "cvss_score": score,
             "cvss_vector": vector,
             "cvss_version": version,

@@ -1,0 +1,35 @@
+# Reading copy for Markdown, HTML, and PDF.
+# findings.json remains the FinalReport record (schema 1.1).
+# The footer keeps the version and the assessment date. The opening does not.
+opening:
+  omit:
+    - assessment_date
+    - version
+review:
+  unread_on_own_line: true
+index:
+  columns:
+    - Finding #
+    - Severity
+    - CVSS
+    - Rule
+    - Title
+  finding_id_nowrap: true
+finding:
+  bar: "#4f7db0"
+  remediation_code_background: "#e8f0f7"
+  fields:
+    - Title
+    - Severity
+    - Reference
+    - Case
+    - Verdict
+    - CVSS
+    - Description
+    - Why it matters
+    - Impact
+    - Evidence
+    - Remediation
+verdict_sentences:
+  latent: "Latent: the pattern is real, and no attacker-controlled value reaches it."
+  no_safe_patch: "No safe patch. The pattern is recorded, and the suggested edit would change a working run."

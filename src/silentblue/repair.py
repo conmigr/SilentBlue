@@ -91,7 +91,7 @@ def upgrade_remediation(
             f"{version} is already outside that range. The finding is already clear. "
             f"Do not delete {name}. {relation} {_SAFETY}"
         )
-    if not fixed:
+    if reason == "unordered" or not fixed:
         return (
             f"{lead}\n\n"
             f"{advisory_id} does not name a fixed version for {ecosystem} {name} {version}. "
@@ -107,6 +107,7 @@ def upgrade_remediation(
     command = _refresh(file, ecosystem, name, fixed)
     return (
         f"{lead}\n\n"
+        f"The parsed fixed version is {fixed}. "
         f"Move {ecosystem} {name} from {version} to {fixed}.{caution} "
         f"{relation} {command} "
         f"After the lockfile changes, the resolved version must be {fixed}, not {version}. "

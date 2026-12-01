@@ -56,11 +56,11 @@ def test_a_model_finding_stays_until_a_real_line_clears_it(workspace):
         profile="assess",
         client=Once(json.dumps(observation)),
     )
-    assert first.exit_code == 1
-    assert "release gate:" in first.message
+    assert first.exit_code == 0
     report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     kept = [item for item in report["findings"] if item["origin"] == "assessment"]
     assert len(kept) == 1
+    assert kept[0]["verdict"] == "latent"
     case_id = kept[0]["case_id"]
 
     class Hold:
@@ -80,8 +80,7 @@ def test_a_model_finding_stays_until_a_real_line_clears_it(workspace):
         profile="assess",
         client=Hold(),
     )
-    assert second.exit_code == 1
-    assert "release gate:" in second.message
+    assert second.exit_code == 0
     again = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     still = [item for item in again["findings"] if item["origin"] == "assessment"]
     assert [item["case_id"] for item in still] == [case_id]

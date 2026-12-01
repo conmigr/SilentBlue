@@ -31,6 +31,7 @@ from silentblue.paths import is_reparse_point, is_within
 from silentblue.playbooks import PLAYBOOKS, Playbook, playbook_for
 from silentblue.rank import case_id_for
 from silentblue.roles import path_role
+from silentblue.titles import specific_title
 from silentblue.reviewlist import build_review_list, save_reply, save_review_list
 from silentblue.scope import is_source_path
 from silentblue.redact import redact
@@ -762,6 +763,8 @@ def _review_prompt(
         "file and line must appear in the excerpts. "
         "category is a short word you choose. "
         "An observation is a missing or weak control. "
+        "title is one short sentence that names the defect, such as a timing compare or a bound query. "
+        "Do not use Control gap. Do not put a package list in the title. "
         "recommendation is the replacement to write at that line so a developer can apply it. "
         "Name the API or setting. Do not include a proof-of-concept or a payload. "
         "A cleared item cites the line that shows the control in place. "
@@ -864,7 +867,12 @@ def _normalize_observation(item: dict) -> dict | None:
         "recommendation": recommendation[:4000],
         "severity": normalized.get("severity") or "medium",
         "confidence": normalized.get("confidence", 0.5),
-        "title": str(normalized.get("title") or category or "Cited control gap")[:200],
+        "title": specific_title(
+            str(normalized.get("title") or ""),
+            rule_id=f"assessment-{category[:40]}",
+            file=relative,
+            description=impact,
+        ),
     }
 
 
@@ -1243,7 +1251,12 @@ def _gap_to_finding(gap: _GapDraft, unit: WorkUnit, playbook: Playbook) -> Findi
         rule_id=f"assessment-{playbook.playbook_id}",
         control_family=playbook.control_family,
         severity=severity,
-        title=gap.title.strip()[:200] or playbook.control_family,
+        title=specific_title(
+            gap.title.strip() or playbook.control_family,
+            rule_id=f"assessment-{playbook.playbook_id}",
+            file=relative,
+            description=gap.description,
+        ),
         file=relative,
         line=gap.line,
         description=redact(gap.description.strip())[:800],

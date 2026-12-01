@@ -12,8 +12,7 @@ import shutil
 import sys
 
 from silentblue.models import Finding
-from silentblue.playbooks import why_it_matters
-from silentblue.reading import display_id
+from silentblue.reading import display_id, matter
 _ROW = re.compile(r"^([A-Za-z][A-Za-z0-9 _./-]{0,40}): (.+)$")
 _SEVERITY = {
     "critical": "\033[38;2;127;29;29m",
@@ -185,27 +184,30 @@ def finding_view(repo_name: str, number: int, finding: Finding) -> list[str]:
     """One finding for the terminal. The report labels, without Markdown marks."""
 
     shown = display_id(repo_name, number)
-    why, impact = why_it_matters(finding.control_family)
+    why, impact = matter(finding)
     case = finding.case_id or "unassigned"
+    verdict = (
+        "Latent: the pattern is real, and no attacker-controlled value reaches it."
+        if finding.verdict == "latent"
+        else (finding.verdict or "detector")
+    )
+    score = "none"
+    if finding.cvss_score is not None and finding.cvss_vector:
+        score = f"{finding.cvss_score:.1f} {finding.cvss_vector}"
     lines = [
         f"{accent(shown)}  {severity(finding.severity)}",
         "",
-        (
-            f"This finding is {finding.severity}, rule {finding.rule_id}, "
-            f"at {finding.file}:{finding.line}, case {case}."
-        ),
-        "",
     ]
-    if finding.role:
-        lines.append(f"The path role is {finding.role}.")
-        lines.append("")
     lines.extend(labeled("Title", _sentence(finding.title)))
     lines.append("")
-    score = "This finding has no CVSS score."
-    if finding.cvss_score is not None:
-        version = finding.cvss_version or "3.1"
-        vector = f"  {finding.cvss_vector}" if finding.cvss_vector else ""
-        score = f"{version}  {finding.cvss_score:.1f}{vector}"
+    lines.extend(labeled("Severity", finding.severity))
+    lines.append("")
+    lines.extend(labeled("Reference", f"{finding.file}:{finding.line}"))
+    lines.append("")
+    lines.extend(labeled("Case", case))
+    lines.append("")
+    lines.extend(labeled("Verdict", verdict))
+    lines.append("")
     lines.extend(labeled("CVSS", score))
     lines.append("")
     lines.extend(labeled("Description", _sentence(finding.description)))

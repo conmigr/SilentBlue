@@ -98,7 +98,7 @@ def _inject_osv(repo) -> None:
         rule_id="dependency-vulnerable",
         control_family="supply-chain",
         severity="critical",
-        title="requests 2.32.3 is named by GHSA-aaaa-bbbb-cccc",
+        title="Dependency vulnerable in requirements.txt",
         file="requirements.txt",
         line=1,
         description="GHSA-aaaa-bbbb-cccc affects PyPI package requests 2.32.3.",
@@ -206,7 +206,7 @@ def test_show_osv_findings_lists_only_advisories(workspace):
     assert "OSV findings: 1" in text
     assert "GHSA-aaaa-bbbb-cccc  PyPI requests 2.32.3  requirements.txt:1" in text
     assert "sql-unparameterized" not in text
-    assert "requests 2.32.3 is named by GHSA-aaaa-bbbb-cccc" in text
+    assert "Dependency vulnerable in requirements.txt" in text
 
 
 def test_show_osv_findings_when_the_scan_did_not_query(workspace):
@@ -375,6 +375,10 @@ def test_cost_shows_the_opening_scan_and_an_nlp_call(workspace):
 def test_a_restart_shows_the_kept_osv_findings(workspace, monkeypatch):
     monkeypatch.setattr("silentblue.supply.load_ca", lambda repo: (True, "ok"))
     repo = _repo(workspace)
+    (repo / "app.py").write_text(
+        "import requests\n" + (repo / "app.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     (repo / "requirements.txt").write_text("requests==2.32.3\n", encoding="utf-8")
 
     def fetch(_payload, _context):
@@ -401,7 +405,17 @@ def test_a_restart_shows_the_kept_osv_findings(workspace, monkeypatch):
     )
     assert queried.exit_code == 1
     assert "release gate:" in queried.message
-    text = _run(workspace, ["show osv findings", "/quit"])
+    pending = iter(["show osv findings", "/quit"])
+    output: list[str] = []
+    code = run_session(
+        repo,
+        state_dir=workspace["state"],
+        manifest_dir=workspace["manifests"],
+        reader=lambda: next(pending),
+        writer=output.append,
+    )
+    assert code == 0
+    text = "\n".join(output)
     assert "Kept from the last OSV query" in text
     assert "OSV findings: 1" in text
     assert "GHSA-aaaa-bbbb-cccc" in text
