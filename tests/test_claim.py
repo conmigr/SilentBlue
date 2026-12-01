@@ -78,11 +78,13 @@ def test_a_constant_caller_is_not_a_network_score(workspace):
         (workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
     )
     product = next(item for item in report["findings"] if item["file"] == "app.py")
-    assert product["verdict"] == "exploitability"
+    assert product["verdict"] == "latent"
+    assert "Latent:" in product["description"]
     assert product["cvss_score"] is None
     test_row = next(item for item in report["findings"] if item["file"].startswith("tests/"))
     assert test_row["verdict"] == "hygiene"
     assert test_row["cvss_score"] is None
+    assert "production path already has the control" not in test_row["remediation"]
 
 
 def test_roles_follow_the_path():

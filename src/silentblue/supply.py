@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from silentblue.models import ComponentDetail, DroppedFinding, FinalReport, Finding, RunState, ScopeResult
+from silentblue.titles import specific_title
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.redact import redact
 from silentblue.repair import choose_fixed, upgrade_remediation
@@ -949,7 +950,6 @@ def _findings_for(
         return [], []
     open_rows: list[tuple[str, str, float | None, str, str, str, str]] = []
     cleared: list[DroppedFinding] = []
-    summaries: list[str] = []
     for vuln in vulns:
         if not isinstance(vuln, dict):
             continue
@@ -973,7 +973,6 @@ def _findings_for(
             )
             continue
         open_rows.append((advisory_id, summary, score, vector, version, fixed, reason))
-        summaries.append(summary)
     if not open_rows:
         return [], cleared
     open_rows.sort(key=lambda item: (-(item[2] if item[2] is not None else -1), item[0]))
@@ -985,6 +984,7 @@ def _findings_for(
         relationship, ""
     )
     listed = ", ".join(ids)
+    filename = package.file.replace("\\", "/").rsplit("/", 1)[-1]
     component = ComponentDetail(
         ecosystem=package.ecosystem,
         name=package.name,
@@ -1012,12 +1012,17 @@ def _findings_for(
         rule_id="dependency-vulnerable",
         control_family=_OSV_FAMILY,
         severity=severity,  # type: ignore[arg-type]
-        title=f"{package.name} {package.version} is named by {listed}",
+        title=specific_title(
+            f"Dependency vulnerable in {filename}",
+            rule_id="dependency-vulnerable",
+            file=package.file,
+            description="",
+        ),
         file=package.file,
         line=package.line,
         description=(
-            f"{listed} affect {package.ecosystem} package {package.name} "
-            f"{package.version}. {' '.join(summaries)}{relation}"
+            f"The advisories are {listed}. "
+            f"They name {package.ecosystem} package {package.name} {package.version}.{relation}"
         ),
         remediation="\n\n".join(notes),
         snippet=_snippet(package.text),

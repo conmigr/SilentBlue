@@ -90,8 +90,9 @@ def test_confirmed_gap_carries_playbook_line_and_verdict(workspace):
     markdown = next((workspace["repo"] / "security-scan").glob("*_report.md")).read_text(encoding="utf-8")
     assert "**Description:**" in markdown
     assert "**Remediation:**" in markdown
-    assert "The playbook is injection." in markdown
-    assert "The verdict is confirmed." in markdown
+    assert "**Playbook:** injection" in markdown
+    assert "**Verdict:** confirmed" in markdown
+    assert "The entry point is view." in markdown
     assert any("read_user calls execute" in prompt for prompt in client.prompts)
 
 

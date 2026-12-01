@@ -21,7 +21,7 @@ Verdict = Literal[
     "declared",
     "observed",
     "hygiene",
-    "exploitability",
+    "latent",
     "already_clear",
 ]
 
@@ -97,6 +97,13 @@ class Finding(BaseModel):
     component: ComponentDetail | None = None
     role: Literal["", "product", "test", "specimen", "docs"] = ""
     owner_confirm: Literal["", "recorded", "stale"] = ""
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def earlier_name(cls, value: object) -> object:
+        if value == "exploitability":
+            return "latent"
+        return value
 
 
 class DroppedFinding(BaseModel):

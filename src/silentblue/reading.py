@@ -5,15 +5,21 @@ JSON and YAML keep their field names. This module only builds the reading copy.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from html import escape
 
 from silentblue.cost import format_usd
 from silentblue.models import FinalReport, Finding
-from silentblue.playbooks import why_it_matters
+from silentblue.reach import HYGIENE_SENTENCE, LATENT_SENTENCE
 
 _BLUE = "0.310 0.490 0.690"
 _LIGHT = "0.910 0.941 0.969"
+_ENTRY = re.compile(r"The entry point is [^.]+.")
+_CODE_LINE = re.compile(
+    r"(?i)^\s*(?:def |class |import |from |return |if |for |while |with |"
+    r"[A-Za-z_][\w.]*(?:\[[^\]]+\])?\s*=|[A-Za-z_][\w.]*\()"
+)
 _SEVERITIES = ("critical", "high", "medium", "low", "info")
 _STAGE_TITLES = {
     "d0": "Scope",
@@ -125,11 +131,8 @@ h1 {{ font-size: 1.6rem; white-space: nowrap; overflow: hidden; text-overflow: e
 table {{ border-collapse: collapse; width: 100%; margin: 0.6rem 0 1.2rem; }}
 th, td {{ text-align: left; padding: 0.35rem 0.6rem; border-bottom: 1px solid #e7e5e4; vertical-align: top; }}
 th {{ font-weight: 700; color: #4f7db0; }}
+table.index th:first-child, table.index td:first-child {{ white-space: nowrap; width: 1%; }}
 .finding {{ border: 1px solid #e7e5e4; border-left: 4px solid #4f7db0; padding: 1rem 1.2rem; margin: 1rem 0; }}
-.critical {{ border-left-color: #7f1d1d; }}
-.high {{ border-left-color: #9a3412; }}
-.medium {{ border-left-color: #a16207; }}
-.low, .info {{ border-left-color: #57534e; }}
 strong {{ font-weight: 700; }}
 pre {{ white-space: pre-wrap; background: #e8f0f7; border-left: 3px solid #4f7db0; padding: 0.7rem 0.8rem; font-family: ui-monospace, Consolas, monospace; }}
 .footer {{ position: fixed; bottom: 0; left: 0; right: 0; padding: 0.4rem 2rem; background: #fff; color: #4f7db0; border-top: 1px solid #e8f0f7; font-size: 12px; }}
@@ -167,7 +170,7 @@ def _document(report: FinalReport) -> list[_Block]:
     ]
     if _partial(report):
         blocks.append(_Block("h2", "Review"))
-        blocks.append(_Block("p", _review_lead(report)))
+        blocks.extend(_Block("p", sentence) for sentence in _review_lines(report))
     product, other = _by_role(report.findings)
     product_noun = "product gap" if len(product) == 1 else "product gaps"
     blocks.extend(
@@ -201,7 +204,7 @@ def _document(report: FinalReport) -> list[_Block]:
     blocks.append(_Block("h2", "Index"))
     blocks.append(_Block("p", f"The index lists {count} {noun}."))
     if report.findings:
-        blocks.append(_Block("table", rows=_index_rows(report)))
+        blocks.append(_Block("table", text="index", rows=_index_rows(report)))
     blocks.append(_Block("h2", "Findings"))
     if report.findings:
         blocks.append(
@@ -228,18 +231,71 @@ def _document(report: FinalReport) -> list[_Block]:
     return blocks
 
 
+def matter(finding: Finding) -> tuple[str, str]:
+    """Why it matters, then impact. Hygiene and latent use the reach sentence."""
+
+    if finding.verdict == "hygiene":
+        return HYGIENE_SENTENCE, HYGIENE_SENTENCE
+    if finding.verdict == "latent":
+        return LATENT_SENTENCE, LATENT_SENTENCE
+    entry = _entry_line(finding.description)
+    if not entry:
+        return LATENT_SENTENCE, LATENT_SENTENCE
+    rest = finding.description.replace(entry, "").strip()
+    why = _sentence(rest) if rest else entry
+    return why, entry
+
+
+def _entry_line(description: str) -> str:
+    match = _ENTRY.search(description)
+    return match.group(0) if match else ""
+
+
 def _finding_blocks(repo_name: str, number: int, finding: Finding) -> list[_Block]:
-    why, impact = why_it_matters(finding.control_family)
+    why, impact = matter(finding)
     shown = display_id(repo_name, number)
     blocks = [
-        _Block("id", shown, body=finding.severity),
-        _Block("p", _facts(finding)),
+        _Block("id", shown),
         _Block("field", "Title", body=_sentence(finding.title)),
-        _Block("field", "CVSS", body=_cvss_body(finding)),
-        _Block("field", "Description", body=_sentence(finding.description)),
-        _Block("field", "Why it matters", body=why),
-        _Block("field", "Impact", body=impact),
+        _Block("field", "Severity", body=finding.severity),
+        _Block("field", "Reference", body=f"{finding.file}:{finding.line}"),
+        _Block("field", "Case", body=finding.case_id or "unassigned"),
+        _Block("field", "Verdict", body=_verdict_body(finding)),
     ]
+    if finding.playbook:
+        blocks.append(_Block("field", "Playbook", body=finding.playbook))
+    if finding.role:
+        blocks.append(_Block("field", "Role", body=finding.role))
+    if finding.owner_confirm == "recorded":
+        blocks.append(
+            _Block("field", "Owner", body="The owner confirmed this test secret. The line hash still matches.")
+        )
+    elif finding.owner_confirm == "stale":
+        blocks.append(_Block("field", "Owner", body="The owner confirm no longer matches this line."))
+    if finding.also_at:
+        listed = ", ".join(str(line) for line in finding.also_at)
+        blocks.append(_Block("field", "Also at", body=f"lines {listed}"))
+    if finding.also_in:
+        blocks.append(_Block("field", "Also in", body=", ".join(finding.also_in)))
+    component = finding.component
+    if component is not None and component.purl.startswith("pkg:"):
+        blocks.append(
+            _Block("field", "Component", body=f"{component.ecosystem} {component.name} {component.version}")
+        )
+        if component.fixed_version:
+            blocks.append(_Block("field", "Fixed version", body=component.fixed_version))
+    ids = finding.advisory_ids or ([finding.advisory_id] if finding.advisory_id else [])
+    if ids:
+        label = "Advisory" if len(ids) == 1 else "Advisories"
+        blocks.append(_Block("field", label, body=", ".join(ids)))
+    blocks.extend(
+        [
+            _Block("field", "CVSS", body=_cvss_body(finding)),
+            _Block("field", "Description", body=_sentence(finding.description)),
+            _Block("field", "Why it matters", body=why),
+            _Block("field", "Impact", body=impact),
+        ]
+    )
     snippet = finding.snippet.strip()
     if snippet:
         blocks.append(_Block("evidence", finding.file, code=tuple(snippet.splitlines())))
@@ -247,8 +303,31 @@ def _finding_blocks(repo_name: str, number: int, finding: Finding) -> list[_Bloc
         blocks.append(_Block("field", "Evidence", body="This finding has no source excerpt."))
     if finding.threat_note.strip():
         blocks.append(_Block("field", "Threat model", body=_sentence(finding.threat_note)))
-    blocks.append(_Block("field", "Remediation", body=finding.remediation.strip() or "This finding has no repair text."))
+    prose, code = _repair_parts(finding.remediation.strip())
+    blocks.append(
+        _Block("repair", "Remediation", body=prose or "This finding has no repair text.", code=code)
+    )
     return blocks
+
+
+def _verdict_body(finding: Finding) -> str:
+    if finding.verdict == "latent":
+        return LATENT_SENTENCE
+    return finding.verdict or "detector"
+
+
+def _repair_parts(text: str) -> tuple[str, tuple[str, ...]]:
+    prose: list[str] = []
+    code: list[str] = []
+    for line in text.splitlines() or [text]:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            continue
+        if stripped and _CODE_LINE.match(line):
+            code.append(stripped)
+        elif stripped:
+            prose.append(stripped)
+    return " ".join(prose), tuple(code)
 
 
 def _partial(report: FinalReport) -> bool:
@@ -261,7 +340,7 @@ def _by_role(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
     return product, other
 
 
-def _review_lead(report: FinalReport) -> str:
+def _review_lines(report: FinalReport) -> list[str]:
     sentences = ["This is a partial assessment. Resume with /scan resume."]
     coverage = report.coverage
     if coverage is not None and coverage.unread:
@@ -279,7 +358,7 @@ def _review_lead(report: FinalReport) -> str:
             sentences.append("Refute did not start.")
         if coverage.miss == "not_started":
             sentences.append("Miss did not start.")
-    return " ".join(sentences)
+    return sentences
 
 
 def _role_rows(report: FinalReport) -> tuple[tuple[str, ...], ...]:
@@ -315,14 +394,9 @@ def _owner_action(finding: Finding) -> str:
 
 
 def _opening(report: FinalReport) -> str:
-    date = assessment_date(report.generated_at)
     kind = "partial assessment" if _partial(report) else f"{report.profile} assessment"
     sentences = [
-        (
-            f"This Silent Blue {kind} of {report.repo_name} "
-            f"was recorded on {date} with version {report.version}."
-        ),
-        "It reviews the source controls and the coverage ledger.",
+        f"This Silent Blue {kind} of {report.repo_name} reviews the source controls and the coverage ledger.",
     ]
     if report.profile == "assess":
         sentences.append("The model review is included.")
@@ -430,7 +504,7 @@ def _category_rows(findings: list[Finding]) -> tuple[tuple[str, ...], ...]:
 
 
 def _index_rows(report: FinalReport) -> tuple[tuple[str, ...], ...]:
-    rows = [("#", "Severity", "CVSS", "Rule", "Title")]
+    rows = [("Finding #", "Severity", "CVSS", "Rule", "Title")]
     for index, finding in enumerate(report.findings, start=1):
         number = finding.number or index
         score = "-" if finding.cvss_score is None else format(finding.cvss_score, ".1f")
@@ -454,53 +528,10 @@ def _dropped_blocks(dropped: list) -> list[_Block]:
     return blocks
 
 
-def _facts(finding: Finding) -> str:
-    case = finding.case_id or "unassigned"
-    parts = [
-        (
-            f"This finding is {finding.severity}, rule {finding.rule_id}, "
-            f"at {finding.file}:{finding.line}, case {case}."
-        )
-    ]
-    if finding.role:
-        parts.append(f"The path role is {finding.role}.")
-    if finding.owner_confirm == "recorded":
-        parts.append("The owner confirmed this test secret. The line hash still matches.")
-    elif finding.owner_confirm == "stale":
-        parts.append("The owner confirm no longer matches this line.")
-    if finding.verdict:
-        parts.append(f"The verdict is {finding.verdict}.")
-    if finding.playbook:
-        parts.append(f"The playbook is {finding.playbook}.")
-    if finding.category:
-        parts.append(f"The category is {finding.category}.")
-    ids = finding.advisory_ids or ([finding.advisory_id] if finding.advisory_id else [])
-    if len(ids) > 1:
-        parts.append(f"The advisories are {', '.join(ids)}.")
-    elif finding.advisory_id:
-        parts.append(f"The advisory is {finding.advisory_id}.")
-    component = finding.component
-    if component is not None and component.purl.startswith("pkg:"):
-        parts.append(f"The component is {component.ecosystem} {component.name} {component.version}.")
-        if component.fixed_version:
-            parts.append(f"The fixed version is {component.fixed_version}.")
-        if component.relationship:
-            parts.append(f"The dependency is {component.relationship}.")
-    if finding.also_at:
-        listed = ", ".join(str(line) for line in finding.also_at)
-        parts.append(f"The same pattern also appears at lines {listed}.")
-    if finding.also_in:
-        parts.append("The same bytes also appear in " + ", ".join(finding.also_in) + ".")
-    return " ".join(parts)
-
-
 def _cvss_body(finding: Finding) -> str:
-    if finding.cvss_score is None:
-        return "This finding has no CVSS score."
-    version = finding.cvss_version or "3.1"
-    score = format(finding.cvss_score, ".1f")
-    vector = f" {finding.cvss_vector}" if finding.cvss_vector else ""
-    return f"{version} {score}{vector}."
+    if finding.cvss_score is None or not finding.cvss_vector:
+        return "none"
+    return f"{format(finding.cvss_score, '.1f')} {finding.cvss_vector}"
 
 
 def _sentence(text: str) -> str:
@@ -529,6 +560,11 @@ def _markdown_blocks(blocks: list[_Block]) -> list[str]:
             lines.extend([block.text, ""])
         elif block.kind == "field":
             lines.extend([f"**{block.text}:** {block.body}", ""])
+        elif block.kind == "repair":
+            lines.extend([f"**{block.text}:** {block.body}", ""])
+            if block.code:
+                lines.extend(_fence("fix", block.code))
+                lines.append("")
         elif block.kind == "evidence":
             lines.extend([f"**Evidence:** {block.text}", ""])
             lines.extend(_fence(block.text, block.code))
@@ -569,31 +605,36 @@ def _html_block(block: _Block) -> str:
     if block.kind == "h2":
         return f"<h2>{escape(block.text)}</h2>"
     if block.kind == "id":
-        severity = escape(block.body or "info")
         return (
-            f"<article class='finding {severity}' id='{escape(block.text)}'>"
+            f"<article class='finding' id='{escape(block.text)}'>"
             f"<h3>{escape(block.text)}</h3>"
         )
     if block.kind == "p":
         return f"<p>{escape(block.text)}</p>"
     if block.kind == "field":
-        closer = "</article>" if block.text == "Remediation" else ""
         body = escape(block.body).replace("\n", "<br>\n")
-        return f"<p><strong>{escape(block.text)}:</strong> {body}</p>{closer}"
+        return f"<p><strong>{escape(block.text)}:</strong> {body}</p>"
+    if block.kind == "repair":
+        body = escape(block.body).replace("\n", "<br>\n")
+        code = ""
+        if block.code:
+            code = f"<pre><code>{escape(chr(10).join(block.code))}</code></pre>"
+        return f"<p><strong>{escape(block.text)}:</strong> {body}</p>{code}</article>"
     if block.kind == "evidence":
         code = escape("\n".join(block.code))
         return f"<p><strong>Evidence:</strong> {escape(block.text)}</p><pre><code>{code}</code></pre>"
     if block.kind == "table":
-        return _html_table(block.rows)
+        css = "index" if block.text == "index" else ""
+        return _html_table(block.rows, css)
     return ""
 
 
-def _html_table(rows: tuple[tuple[str, ...], ...]) -> str:
+def _html_table(rows: tuple[tuple[str, ...], ...], css: str = "") -> str:
     if not rows:
         return ""
     head = "".join(f"<th>{escape(cell)}</th>" for cell in rows[0])
     body: list[str] = []
-    link_ids = rows[0] and rows[0][0] in {"#", "\\#"}
+    link_ids = rows[0] and rows[0][0] in {"#", "Finding #", "\\#"}
     for row in rows[1:]:
         cells = []
         for index, cell in enumerate(row):
@@ -602,7 +643,8 @@ def _html_table(rows: tuple[tuple[str, ...], ...]) -> str:
                 shown = f"<a href='#{escape(cell)}'>{shown}</a>"
             cells.append(f"<td>{shown}</td>")
         body.append("<tr>" + "".join(cells) + "</tr>")
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table>"
+    attr = f" class='{css}'" if css else ""
+    return f"<table{attr}><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table>"
 
 
 class _Pdf:
@@ -672,14 +714,24 @@ class _Pdf:
             self.room(16)
             self.text("F2", 11, 50, self.y, f"Evidence: {block.text}", "0 0 0")
             self.y -= 14
-            for raw in block.code or ("",):
-                for piece in _hard(raw, 84):
-                    self.room(13)
-                    self.fill(48, self.y - 3, 516, 13, _LIGHT)
-                    self.text("F3", 9, 54, self.y, piece)
-                    self.y -= 13
+            self._code(block.code)
+        elif block.kind == "repair":
+            self.room(16)
+            self.text("F2", 11, 50, self.y, f"{block.text}:", "0 0 0")
+            self.y -= 14
+            self._paragraph(block.body, "F1", 11, "0 0 0")
+            if block.code:
+                self._code(block.code)
         elif block.kind == "table":
             self._table(block.rows)
+
+    def _code(self, lines: tuple[str, ...]) -> None:
+        for raw in lines or ("",):
+            for piece in _hard(raw, 84):
+                self.room(13)
+                self.fill(48, self.y - 3, 516, 13, _LIGHT)
+                self.text("F3", 9, 54, self.y, piece)
+                self.y -= 13
 
     def _paragraph(self, text: str, font: str, size: float, color: str) -> None:
         width = 92 if size >= 11 else 100
@@ -693,18 +745,27 @@ class _Pdf:
             return
         cols = max(len(row) for row in rows)
         size = 8.0 if cols > 5 else 9.0
-        width = 512 / cols
-        capacity = max(4, int(width / (size * 0.5)) - 1)
+        id_col = rows[0][0] == "Finding #"
+        if id_col and cols > 1:
+            longest = max((len(row[0]) if row else 0) for row in rows)
+            id_width = max(len("Finding #"), longest) * size * 0.55 + 10
+            rest = max(40.0, (512 - id_width) / (cols - 1))
+            widths = [id_width, *([rest] * (cols - 1))]
+        else:
+            widths = [512 / cols] * cols
         line_h = size + 6
 
         def emit(row: tuple[str, ...], bold: bool, y: float) -> None:
             font = "F2" if bold else "F1"
             color = _BLUE if bold else "0 0 0"
+            x = 50.0
             for index in range(cols):
                 cell = row[index] if index < len(row) else ""
-                if len(cell) > capacity:
-                    cell = cell[: capacity - 3] + "..."
-                self.text(font, size, 50 + index * width, y, cell, color)
+                room = max(4, int(widths[index] / (size * 0.5)) - 1)
+                if not (id_col and index == 0) and len(cell) > room:
+                    cell = cell[: room - 3] + "..."
+                self.text(font, size, x, y, cell, color)
+                x += widths[index]
 
         header = rows[0]
         self.room(line_h)
