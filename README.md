@@ -1,6 +1,6 @@
 # Silent Blue
 
-<img src="docs/logo.png" alt="Silent Blue" width="280">
+<img src="docs/silentblue-logo.png" alt="Silent Blue" width="140">
 
 Silent Blue is a defensive security harness. It inventories a repository, looks for missing or weak security controls, ranks those gaps, and writes one report a person can review.
 
