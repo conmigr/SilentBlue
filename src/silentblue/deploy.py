@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from silentblue.casefiles import findings_file, load_report
+from silentblue.workspace import manifest_dir_for
 from silentblue.envfile import load_operator_env
 from silentblue.errors import SilentBlueError, UsageError
 from silentblue.manifest import write_manifest
@@ -39,7 +40,7 @@ _COMPOSE_NAMES = frozenset(
     {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
 )
 _SKIP_DIRS = frozenset(
-    {".git", "node_modules", "vendor", "security-scan", "security-remediation", ".silentblue", "__pycache__", ".venv", "venv", "dist", "build"}
+    {".git", "node_modules", "vendor", "security-scan", "security-remediation", "scans", ".silentblue", "__pycache__", ".venv", "venv", "dist", "build"}
 )
 _MAX_FILES = 200
 _MAX_BYTES = 256 * 1024
@@ -151,6 +152,7 @@ def run_deploy(
     snapshot: Path | None = None,
     deploy_dir: Path | None = None,
     findings: Path | None = None,
+    output_dir: Path | None = None,
     manifest_dir: Path | None = None,
     cwd: Path | None = None,
     argv: list[str] | None = None,
@@ -175,7 +177,7 @@ def run_deploy(
         snapshot_path = snapshot
         if snapshot_path is None and os.environ.get("SILENTBLUE_DEPLOY_SNAPSHOT", "").strip():
             snapshot_path = Path(os.environ["SILENTBLUE_DEPLOY_SNAPSHOT"].strip())
-        report_path = findings_file(root, findings)
+        report_path = findings_file(root, findings, output_dir=output_dir, cwd=cwd)
         report = load_report(report_path)
         declared = _declared_findings(root, deploy_dir)
         if snapshot_path is not None:
@@ -191,7 +193,14 @@ def run_deploy(
             found, edge_passed = _url_findings(named_url, observation, report.findings)
             observed.extend(found)
         merged = _merge(report, declared, observed, account_observed, url_observed, edge_passed)
-        written = write_report(merged, root, "security-scan", datetime.now(timezone.utc))
+        written = write_report(
+            merged,
+            root,
+            "security-scan",
+            datetime.now(timezone.utc),
+            output_dir=output_dir,
+            cwd=cwd,
+        )
         findings_path = str(written)
         message = (
             f"recorded {len(declared)} declared gaps and {len(observed)} observed gaps"
@@ -203,9 +212,18 @@ def run_deploy(
         exit_code = 1
         message = redact(str(exc))
     try:
+        resolved_manifest = (
+            manifest_dir
+            if manifest_dir is not None
+            else (
+                manifest_dir_for(repo, None, output_dir=output_dir, cwd=cwd)
+                if repo.expanduser().is_dir()
+                else (cwd or Path.cwd())
+            )
+        )
         manifest_path = str(
             write_manifest(
-                manifest_dir or cwd or Path.cwd(),
+                resolved_manifest,
                 {
                     "command": "deploy",
                     "argv": argv or [],

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from silentblue.manifests import is_inactive_manifest, is_requirement_candidate
 from silentblue.models import Finding
 from silentblue.redact import redact
 
@@ -253,9 +254,11 @@ def _supply(path: str, number: int, line: str) -> list[Finding]:
     name = path.rsplit("/", 1)[-1].lower()
     portable = path.replace("\\", "/")
     hits: list[Finding] = []
+    if is_inactive_manifest(portable):
+        return hits
     if name in {"package.json", "composer.json"} and _WILDCARD_VERSION.search(line):
         hits.append(_hit(path, number, line, "dependency-unpinned", "supply-chain", "medium", "Dependency version is unpinned", "A manifest accepts any version, or latest.", _DEP_REPAIR, 0.8))
-    if name.startswith("requirements") or name in {"pipfile", "constraints.txt"}:
+    if is_requirement_candidate(portable) or name == "pipfile":
         if _CLEARTEXT_DEP.search(line):
             hits.append(_hit(path, number, line, "dependency-cleartext", "supply-chain", "medium", "Dependency fetched without TLS", "A dependency line uses cleartext HTTP or trusts a host.", _DEP_REPAIR, 0.85))
     if _PIPED.search(line):

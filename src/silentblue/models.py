@@ -227,6 +227,8 @@ class RunState(BaseModel):
 
     schema_version: Literal["1.0"] = "1.0"
     tool_version: str
+    ruleset_digest: str = ""
+    fresh: bool = False
     run_id: str
     repo: str
     repo_name: str
@@ -316,6 +318,7 @@ class FinalReport(BaseModel):
     schema_version: Literal["1.0", "1.1"] = "1.1"
     tool: Literal["silentblue"] = "silentblue"
     version: str
+    ruleset_digest: str = ""
     repo_name: str
     profile: ProfileName = "detect"
     stop_after: StageName
@@ -365,6 +368,7 @@ class ScopeConfig(BaseModel):
             "build",
             "security-scan",
             "security-remediation",
+            "scans",
             ".silentblue",
             ".claude",
             ".cursor",

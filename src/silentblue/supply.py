@@ -20,6 +20,11 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from silentblue.manifests import (
+    active_requirement_files,
+    is_inactive_manifest,
+    is_requirement_candidate,
+)
 from silentblue.models import ComponentDetail, DroppedFinding, FinalReport, Finding, RunState, ScopeResult
 from silentblue.titles import specific_title
 from silentblue.paths import is_reparse_point, is_within
@@ -137,16 +142,19 @@ def offline_findings(repo: Path, scope: ScopeResult) -> list[Finding]:
     """Return pin, install-verification, and CA-bundle findings. No network."""
 
     root = repo.resolve()
+    active_reqs = active_requirement_files(root, scope)
     findings: list[Finding] = []
     for item in scope.files:
+        if is_inactive_manifest(item.path, active_reqs):
+            continue
         path = root / item.path
         if not is_within(root, path) or is_reparse_point(path):
             continue
         text = _read(path)
         if text is None:
             continue
-        findings.extend(_pin_findings(root, item.path, text))
-        findings.extend(_install_findings(root, item.path, text))
+        findings.extend(_pin_findings(root, item.path, text, active_reqs=active_reqs))
+        findings.extend(_install_findings(root, item.path, text, active_reqs=active_reqs))
     return findings
 
 
@@ -237,15 +245,23 @@ def retain_advisories(state: RunState, previous: FinalReport) -> tuple[RunState,
 
     if previous.advisories != "queried" or state.scope is None:
         return state, ""
+    if previous.version and state.tool_version and previous.version != state.tool_version:
+        return state, ""
+    if previous.ruleset_digest and state.ruleset_digest and previous.ruleset_digest != state.ruleset_digest:
+        return state, ""
     if not previous.advisory_fingerprint:
         return state, UNRECORDED_NOTE
-    current = fingerprint_packages(_advisory_packages(Path(state.repo), state.scope))
+    root = Path(state.repo)
+    current = fingerprint_packages(_advisory_packages(root, state.scope))
     if current != previous.advisory_fingerprint:
         return state, CHANGED_NOTE
+    active_reqs = active_requirement_files(root, state.scope)
     seen = {finding.case_id for finding in state.findings if finding.case_id}
     carried = []
     for finding in previous.findings:
         if finding.rule_id != "dependency-vulnerable" or finding.case_id in seen:
+            continue
+        if is_inactive_manifest(finding.file, active_reqs):
             continue
         carried.append(finding.model_copy(update={"number": 0, "threat_note": ""}))
         seen.add(finding.case_id)
@@ -397,8 +413,18 @@ def osv_endpoint() -> tuple[str, str, str, str]:
 _CRITICAL = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 _HIGH_CHANGE = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
 _HIGH_READ = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
-_MEDIUM_READ = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+_MEDIUM_SHELL = "CVSS:3.1/AV:L/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H"
+_MEDIUM_WORKFLOW = "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:N"
+_MEDIUM_CSRF = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:H/A:N"
 _MEDIUM_UI = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+_MEDIUM_NET_HIGH = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N"
+_MEDIUM_AVAIL = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H"
+_MEDIUM_LOCAL_SECRET = "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+_MEDIUM_SESSION_UI = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"
+_MEDIUM_AUTH_MOD = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N"
+_MEDIUM_READ = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+_MEDIUM_NET_MOD = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N"
+_MEDIUM_PIN = "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N"
 _LOW = "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N"
 _INFO = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"
 
@@ -420,15 +446,59 @@ _BY_RULE: dict[str, tuple[float, str]] = {
     "jwt-verify-disabled": (8.8, _HIGH_CHANGE),
     "piped-download": (8.8, _HIGH_CHANGE),
     "request-url-from-input": (8.8, _HIGH_CHANGE),
+    "deploy-admin-exposed": (8.8, _HIGH_CHANGE),
+    "assessment-injection": (8.8, _HIGH_CHANGE),
+    "assessment-deserialization": (8.8, _HIGH_CHANGE),
     "hardcoded-secret": (7.5, _HIGH_READ),
     "default-credential": (7.5, _HIGH_READ),
     "weak-password-hash": (7.5, _HIGH_READ),
     "token-in-web-storage": (7.5, _HIGH_READ),
     "path-from-request": (7.5, _HIGH_READ),
+    "deploy-listener-cleartext": (7.5, _HIGH_READ),
+    "deploy-certificate-untrusted": (7.5, _HIGH_READ),
+    "deploy-certificate-name": (7.5, _HIGH_READ),
+    "assessment-request-routing": (7.5, _HIGH_READ),
+    "assessment-secrets": (7.5, _HIGH_READ),
+    "workflow-permissions-wide": (6.8, _MEDIUM_WORKFLOW),
+    "assessment-supply-chain": (6.8, _MEDIUM_WORKFLOW),
+    "shell-enabled": (6.7, _MEDIUM_SHELL),
+    "csrf-disabled": (6.5, _MEDIUM_CSRF),
     "html-parsed-from-string": (6.1, _MEDIUM_UI),
     "redirect-from-request": (6.1, _MEDIUM_UI),
     "header-from-request": (6.1, _MEDIUM_UI),
     "cors-wildcard": (6.1, _MEDIUM_UI),
+    "tls-verify-disabled": (5.9, _MEDIUM_NET_HIGH),
+    "install-verification-disabled": (5.9, _MEDIUM_NET_HIGH),
+    "dependency-cleartext": (5.9, _MEDIUM_NET_HIGH),
+    "weak-cipher": (5.9, _MEDIUM_NET_HIGH),
+    "weak-token-random": (5.9, _MEDIUM_NET_HIGH),
+    "rate-limit-disabled": (5.9, _MEDIUM_AVAIL),
+    "deploy-hsts-missing": (5.9, _MEDIUM_NET_HIGH),
+    "deploy-certificate-expiring": (5.9, _MEDIUM_NET_HIGH),
+    "assessment-authentication": (5.9, _MEDIUM_NET_HIGH),
+    "assessment-cryptography": (5.9, _MEDIUM_NET_HIGH),
+    "assessment-transport": (5.9, _MEDIUM_NET_HIGH),
+    "assessment-resource-limits": (5.9, _MEDIUM_AVAIL),
+    "credential-logged": (5.5, _MEDIUM_LOCAL_SECRET),
+    "assessment-logging": (5.5, _MEDIUM_LOCAL_SECRET),
+    "cookie-flag-disabled": (5.4, _MEDIUM_SESSION_UI),
+    "request-body-expanded": (5.4, _MEDIUM_AUTH_MOD),
+    "security-header-disabled": (5.4, _MEDIUM_SESSION_UI),
+    "deploy-cookie-flags": (5.4, _MEDIUM_SESSION_UI),
+    "deploy-origin-public": (5.4, _MEDIUM_SESSION_UI),
+    "deploy-waf-unattached": (5.4, _MEDIUM_SESSION_UI),
+    "deploy-forwarded-header": (5.4, _MEDIUM_SESSION_UI),
+    "assessment-access-control": (5.4, _MEDIUM_AUTH_MOD),
+    "assessment-configuration": (5.4, _MEDIUM_SESSION_UI),
+    "assessment-deployment": (5.4, _MEDIUM_SESSION_UI),
+    "ca-bundle-missing": (4.8, _MEDIUM_NET_MOD),
+    "dependency-unpinned": (4.2, _MEDIUM_PIN),
+    "debug-enabled": (3.1, _LOW),
+    "logging-disabled": (3.1, _LOW),
+    "deploy-content-type-options": (3.1, _LOW),
+    "deploy-frame-options": (3.1, _LOW),
+    "deploy-url-unreachable": (0.0, _INFO),
+    "deploy-redirect-elsewhere": (0.0, _INFO),
 }
 
 
@@ -563,21 +633,32 @@ def _directory(relative: str) -> str:
 
 def _declarations(repo: Path, scope: ScopeResult) -> list[_Package]:
     root = repo.resolve()
+    active_reqs = active_requirement_files(root, scope)
     found: list[_Package] = []
     for item in scope.files:
+        if is_inactive_manifest(item.path, active_reqs):
+            continue
         path = root / item.path
         if not is_within(root, path) or is_reparse_point(path):
             continue
         text = _read(path)
         if text is None:
             continue
-        found.extend(_packages(root, item.path, text))
+        found.extend(_packages(root, item.path, text, active_reqs=active_reqs))
     return found
 
 
-def _packages(repo: Path, relative: str, text: str) -> list[_Package]:
+def _packages(
+    repo: Path,
+    relative: str,
+    text: str,
+    *,
+    active_reqs: set[str] | None = None,
+) -> list[_Package]:
+    if is_inactive_manifest(relative, active_reqs):
+        return []
     name = _basename(relative)
-    if name.startswith("requirements") or name == "constraints.txt":
+    if is_requirement_candidate(relative):
         return _requirement_packages(repo, relative, text)
     if name == "package.json":
         return _npm_packages(repo, relative, text)
@@ -588,9 +669,15 @@ def _packages(repo: Path, relative: str, text: str) -> list[_Package]:
     return []
 
 
-def _pin_findings(repo: Path, relative: str, text: str) -> list[Finding]:
+def _pin_findings(
+    repo: Path,
+    relative: str,
+    text: str,
+    *,
+    active_reqs: set[str] | None = None,
+) -> list[Finding]:
     findings: list[Finding] = []
-    for package in _packages(repo, relative, text):
+    for package in _packages(repo, relative, text, active_reqs=active_reqs):
         if package.exact or _has_upper_bound(package.version):
             continue
         if _locked(repo, relative, package):
@@ -611,8 +698,14 @@ def _pin_findings(repo: Path, relative: str, text: str) -> list[Finding]:
     return findings
 
 
-def _install_findings(repo: Path, relative: str, text: str) -> list[Finding]:
-    if not _install_file(relative):
+def _install_findings(
+    repo: Path,
+    relative: str,
+    text: str,
+    *,
+    active_reqs: set[str] | None = None,
+) -> list[Finding]:
+    if not _install_file(relative, active_reqs=active_reqs):
         return []
     findings: list[Finding] = []
     name = _basename(relative)
@@ -878,11 +971,12 @@ def _pipfile_lock_names(text: str) -> set[str]:
     return names
 
 
-def _install_file(relative: str) -> bool:
+def _install_file(relative: str, *, active_reqs: set[str] | None = None) -> bool:
+    if is_inactive_manifest(relative, active_reqs):
+        return False
     name = _basename(relative)
     portable = relative.replace("\\", "/")
-    if name.startswith("requirements") or name in {
-        "constraints.txt",
+    if is_requirement_candidate(relative) or name in {
         "pipfile",
         "pip.conf",
         "pip.ini",
@@ -1038,10 +1132,17 @@ def _findings_for(
 
 
 def _exact_pins(repo: Path, scope: ScopeResult) -> dict[str, list[tuple[str, str]]]:
+    from silentblue.locks import resolved_packages
+
+    active_reqs = active_requirement_files(repo, scope)
     pins: dict[str, list[tuple[str, str]]] = {}
+    for item in resolved_packages(repo):
+        if item.version:
+            pins.setdefault(item.name.lower(), []).append((item.file, item.version))
     for item in scope.files:
-        base = item.path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if not (base.startswith("requirements") or base == "constraints.txt"):
+        if is_inactive_manifest(item.path, active_reqs):
+            continue
+        if not is_requirement_candidate(item.path):
             continue
         path = repo / item.path
         text = _read(path)
@@ -1126,7 +1227,7 @@ def _best_cvss(vuln: dict) -> tuple[float | None, str, str]:
 
 def _rank(score: float | None) -> tuple[str, float]:
     if score is None:
-        return "medium", 0.6
+        return "low", 0.6
     if score >= 9:
         return "critical", 0.9
     if score >= 7:

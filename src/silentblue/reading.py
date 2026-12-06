@@ -8,6 +8,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from html import escape
+from pathlib import Path
+
+import yaml
 
 from silentblue.cost import format_usd
 from silentblue.models import FinalReport, Finding
@@ -16,9 +19,21 @@ from silentblue.reach import HYGIENE_SENTENCE, LATENT_SENTENCE
 _BLUE = "0.310 0.490 0.690"
 _LIGHT = "0.910 0.941 0.969"
 _ENTRY = re.compile(r"The entry point is [^.]+.")
-_CODE_LINE = re.compile(
-    r"(?i)^\s*(?:def |class |import |from |return |if |for |while |with |"
-    r"[A-Za-z_][\w.]*(?:\[[^\]]+\])?\s*=|[A-Za-z_][\w.]*\()"
+_PROSE_LEAD = re.compile(
+    r"^(?:If|For|With|From|Return|Use|Set|Move|Apply|Leave|Do|Confirm|Point|Delete|"
+    r"Replace|Keep|After|No|This|The|An|A|In|Check|Review|Serve|Send|Attach|Put|Renew)\s"
+)
+_STRICT_CODE_LINE = re.compile(
+    r"^\s*(?:"
+    r"def\s+[A-Za-z_]\w*\s*\("
+    r"|class\s+[A-Za-z_]\w*[:(]"
+    r"|from\s+[A-Za-z_][\w.]*\s+import\s+"
+    r"|import\s+[A-Za-z_][\w.]*"
+    r"|(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*="
+    r"|[a-z_][\w.]*(?:\[[^\]]+\])?\s*=\s*[^=]"
+    r"|[A-Za-z_][\w.]*\(.*\)\s*;?\s*$"
+    r"|(?:python\s+-m\s+pip|pip\s+install|npm\s+install|uv\s+lock|poetry\s+update|go\s+get|cargo\s+update)\b"
+    r")"
 )
 _SEVERITIES = ("critical", "high", "medium", "low", "info")
 _STAGE_TITLES = {
@@ -39,7 +54,45 @@ _DROP_SENTENCE = {
     "fixed_clause": "The inserted text is a fixed clause.",
     "fixture": "The value is a fixture, not a live credential.",
     "duplicate": "The same rule already covers a nearby line.",
+    "already_clear": "The package is not imported by runtime code, or an active manifest already pins a fixed version.",
+    "inactive_manifest": "The file is a backup, archive, or unreferenced manifest snapshot.",
 }
+_RULE_IMPACT: dict[str, str] = {
+    "hardcoded-secret": "Anyone who reads this file or repository history can use the credential directly.",
+    "default-credential": "Callers can authenticate with a known default value until the credential is rotated.",
+    "token-in-web-storage": "Scripts running in the page origin can read the stored session token.",
+    "cors-wildcard": "Any browser origin can read responses exposed under this cross-origin policy.",
+    "jwt-verify-disabled": "Unverified tokens can be accepted without a valid cryptographic signature.",
+    "csrf-disabled": "Cross-site requests can invoke state-changing routes with ambient browser credentials.",
+    "cookie-flag-disabled": "Session cookies without Secure or HttpOnly are exposed to cleartext transport or page scripts.",
+    "weak-password-hash": "Fast hashes lower the cost of offline recovery if password digests are exposed.",
+    "weak-cipher": "Unauthenticated or deprecated ciphers expose ciphertext to tampering or recovery.",
+    "weak-token-random": "Predictable random generators let an observer guess generated tokens.",
+    "request-body-expanded": "Callers can supply model fields the route did not explicitly allow.",
+    "rate-limit-disabled": "Repeated requests can exhaust route capacity or brute-force credentials without throttling.",
+    "security-header-disabled": "Responses omit host or browser protections on routes using this setting.",
+    "dependency-unpinned": "Installs can resolve a newer untested upstream release until versions are pinned or locked.",
+    "dependency-cleartext": "Package downloads over cleartext HTTP or trusted-host flags can be modified in transit.",
+    "install-verification-disabled": "Package installs skip TLS certificate checks and accept untrusted endpoints.",
+    "ca-bundle-missing": "Installs referencing a missing CA bundle fail verification or fall back unexpectedly.",
+    "piped-download": "Remote script content executes directly in the shell without signature or hash verification.",
+    "workflow-permissions-wide": "Workflow jobs run with broader repository permissions than least privilege requires.",
+    "logging-disabled": "Disabled loggers omit audit records needed to investigate failures.",
+}
+_SPEC_CACHE: dict | None = None
+
+
+def _report_spec() -> dict:
+    global _SPEC_CACHE
+    if _SPEC_CACHE is not None:
+        return _SPEC_CACHE
+    spec_path = Path(__file__).resolve().parent / "profiles" / "report.yaml"
+    try:
+        loaded = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+        _SPEC_CACHE = loaded if isinstance(loaded, dict) else {}
+    except OSError:
+        _SPEC_CACHE = {}
+    return _SPEC_CACHE
 _STAGE_SENTENCE = {
     "completed": "finished",
     "cached": "used a cached result",
@@ -116,6 +169,16 @@ def finding_markdown(finding: Finding, index: int, repo_name: str) -> list[str]:
 def render_html(report: FinalReport) -> str:
     """One self-contained HTML file. It loads nothing from the network."""
 
+    spec = _report_spec()
+    finding_spec = spec.get("finding") or {}
+    index_spec = spec.get("index") or {}
+    bar = str(finding_spec.get("bar") or "#4f7db0")
+    code_bg = str(finding_spec.get("remediation_code_background") or "#e8f0f7")
+    nowrap_rule = (
+        "table.index th:first-child, table.index td:first-child { white-space: nowrap; width: 1%; }"
+        if index_spec.get("finding_id_nowrap", True)
+        else ""
+    )
     body = "\n".join(_html_block(block) for block in _document(report))
     title = assessment_title(report.repo_name, partial=_partial(report))
     foot = escape(footer_line(report))
@@ -126,16 +189,16 @@ def render_html(report: FinalReport) -> str:
 <title>{escape(title)}</title>
 <style>
 body {{ font: 15px/1.5 system-ui, sans-serif; margin: 2rem auto 4rem; max-width: 72rem; color: #1c1917; background: #fff; font-variant-numeric: tabular-nums; }}
-h1, h2, h3 {{ color: #4f7db0; font-weight: 700; }}
+h1, h2, h3 {{ color: {bar}; font-weight: 700; }}
 h1 {{ font-size: 1.6rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 table {{ border-collapse: collapse; width: 100%; margin: 0.6rem 0 1.2rem; }}
 th, td {{ text-align: left; padding: 0.35rem 0.6rem; border-bottom: 1px solid #e7e5e4; vertical-align: top; }}
-th {{ font-weight: 700; color: #4f7db0; }}
-table.index th:first-child, table.index td:first-child {{ white-space: nowrap; width: 1%; }}
-.finding {{ border: 1px solid #e7e5e4; border-left: 4px solid #4f7db0; padding: 1rem 1.2rem; margin: 1rem 0; }}
+th {{ font-weight: 700; color: {bar}; }}
+{nowrap_rule}
+.finding {{ border: 1px solid #e7e5e4; border-left: 4px solid {bar}; padding: 1rem 1.2rem; margin: 1rem 0; }}
 strong {{ font-weight: 700; }}
-pre {{ white-space: pre-wrap; background: #e8f0f7; border-left: 3px solid #4f7db0; padding: 0.7rem 0.8rem; font-family: ui-monospace, Consolas, monospace; }}
-.footer {{ position: fixed; bottom: 0; left: 0; right: 0; padding: 0.4rem 2rem; background: #fff; color: #4f7db0; border-top: 1px solid #e8f0f7; font-size: 12px; }}
+pre {{ white-space: pre-wrap; background: {code_bg}; border-left: 3px solid {bar}; padding: 0.7rem 0.8rem; font-family: ui-monospace, Consolas, monospace; }}
+.footer {{ position: fixed; bottom: 0; left: 0; right: 0; padding: 0.4rem 2rem; background: #fff; color: {bar}; border-top: 1px solid {code_bg}; font-size: 12px; }}
 @media print {{
   body {{ margin: 0.6in; margin-bottom: 0.8in; }}
   .finding {{ break-inside: avoid; }}
@@ -232,18 +295,35 @@ def _document(report: FinalReport) -> list[_Block]:
 
 
 def matter(finding: Finding) -> tuple[str, str]:
-    """Why it matters, then impact. Hygiene and latent use the reach sentence."""
+    """Why it matters, then impact. Never claims Latent on an active finding."""
 
     if finding.verdict == "hygiene":
-        return HYGIENE_SENTENCE, HYGIENE_SENTENCE
+        return HYGIENE_SENTENCE, "Local test or probe scope only; not exposed on a production runtime path."
     if finding.verdict == "latent":
-        return LATENT_SENTENCE, LATENT_SENTENCE
+        latent = str((_report_spec().get("verdict_sentences") or {}).get("latent") or LATENT_SENTENCE)
+        return latent, latent
     entry = _entry_line(finding.description)
-    if not entry:
-        return LATENT_SENTENCE, LATENT_SENTENCE
-    rest = finding.description.replace(entry, "").strip()
-    why = _sentence(rest) if rest else entry
-    return why, entry
+    if entry:
+        rest = finding.description.replace(entry, "").strip()
+        why = _sentence(rest) if rest else _sentence(finding.title)
+        return why, entry
+    if finding.rule_id == "dependency-vulnerable":
+        if finding.component is not None and finding.component.name:
+            comp = finding.component
+            pkg = f"{comp.ecosystem} {comp.name} {comp.version}".strip()
+            return (
+                f"This repository imports {pkg}, which matches the listed upstream advisories.",
+                f"Runtime code importing {comp.name} loads the affected release until the dependency pin is updated.",
+            )
+        return _sentence(finding.description), _sentence(finding.title)
+    if finding.rule_id in _RULE_IMPACT:
+        return _sentence(finding.description), _RULE_IMPACT[finding.rule_id]
+    if finding.origin == "deployment" or finding.rule_id.startswith("deploy-"):
+        return (
+            _sentence(finding.description),
+            "Clients or network peers connecting to this endpoint encounter the missing edge or transport control.",
+        )
+    return _sentence(finding.description), _sentence(finding.title)
 
 
 def _entry_line(description: str) -> str:
@@ -312,20 +392,27 @@ def _finding_blocks(repo_name: str, number: int, finding: Finding) -> list[_Bloc
 
 def _verdict_body(finding: Finding) -> str:
     if finding.verdict == "latent":
-        return LATENT_SENTENCE
+        return str((_report_spec().get("verdict_sentences") or {}).get("latent") or LATENT_SENTENCE)
     return finding.verdict or "detector"
 
 
 def _repair_parts(text: str) -> tuple[str, tuple[str, ...]]:
     prose: list[str] = []
     code: list[str] = []
+    in_fence = False
     for line in text.splitlines() or [text]:
         stripped = line.strip()
         if stripped.startswith("```"):
+            in_fence = not in_fence
             continue
-        if stripped and _CODE_LINE.match(line):
+        if not stripped:
+            continue
+        if in_fence:
+            code.append(line.rstrip())
+            continue
+        if not _PROSE_LEAD.match(stripped) and _STRICT_CODE_LINE.match(line):
             code.append(stripped)
-        elif stripped:
+        else:
             prose.append(stripped)
     return " ".join(prose), tuple(code)
 
@@ -504,7 +591,12 @@ def _category_rows(findings: list[Finding]) -> tuple[tuple[str, ...], ...]:
 
 
 def _index_rows(report: FinalReport) -> tuple[tuple[str, ...], ...]:
-    rows = [("Finding #", "Severity", "CVSS", "Rule", "Title")]
+    cols = (_report_spec().get("index") or {}).get("columns")
+    if isinstance(cols, list) and len(cols) == 5:
+        header = tuple(str(col) for col in cols)
+    else:
+        header = ("Finding #", "Severity", "CVSS", "Rule", "Title")
+    rows = [header]
     for index, finding in enumerate(report.findings, start=1):
         number = finding.number or index
         score = "-" if finding.cvss_score is None else format(finding.cvss_score, ".1f")
@@ -529,9 +621,14 @@ def _dropped_blocks(dropped: list) -> list[_Block]:
 
 
 def _cvss_body(finding: Finding) -> str:
-    if finding.cvss_score is None or not finding.cvss_vector:
+    if finding.cvss_score is None:
+        if finding.rule_id == "dependency-vulnerable":
+            return "unrated by upstream advisory"
         return "none"
-    return f"{format(finding.cvss_score, '.1f')} {finding.cvss_vector}"
+    if finding.cvss_vector:
+        return f"{format(finding.cvss_score, '.1f')} {finding.cvss_vector}"
+    version = finding.cvss_version or "3.1"
+    return f"{format(finding.cvss_score, '.1f')} (CVSS {version})"
 
 
 def _sentence(text: str) -> str:

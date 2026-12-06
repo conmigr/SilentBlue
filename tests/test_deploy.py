@@ -25,7 +25,7 @@ def _ready(workspace) -> None:
 
 
 def _rules(workspace) -> set[str]:
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     return {item["rule_id"] for item in report["findings"] if item["control_family"] == "deployment"}
 
 
@@ -103,7 +103,7 @@ def test_snapshot_outside_the_repo_is_observed_and_inside_is_refused(workspace, 
     assert result.exit_code == 0
     assert result.account_observed is True
     assert "deploy-admin-exposed" in _rules(workspace)
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     observed = [item for item in report["findings"] if item["verdict"] == "observed"]
     assert observed and observed[0]["origin"] == "deployment"
     inside = workspace["repo"] / "account.json"

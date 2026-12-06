@@ -11,11 +11,12 @@ import re
 import subprocess
 from pathlib import Path
 
+from silentblue.manifests import active_requirement_files, is_inactive_manifest
 from silentblue.models import ScopeResult
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.redact import redact
 from silentblue.scope import is_source_path
-from silentblue.threat import threat_status
+from silentblue.threat import acceptance_path, threat_status
 
 _JS_IMPORT = re.compile(
     r"""(?:import|export)\s+(?:[^'"\n]+?\s+from\s+)?['"](\.[^'"]+)['"]|require\(\s*['"](\.[^'"]+)['"]\s*\)"""
@@ -23,20 +24,30 @@ _JS_IMPORT = re.compile(
 _JS_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue")
 
 
-def build_review_list(repo: Path, scope: ScopeResult, state_dir: Path) -> tuple[list[str], str]:
+def build_review_list(
+    repo: Path,
+    scope: ScopeResult,
+    state_dir: Path,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[list[str], str]:
     """Return the model paths, in order, and why the list was built that way."""
 
     root = repo.resolve()
+    active_reqs = active_requirement_files(root, scope)
     allowed = {
         item.path.replace("\\", "/")
         for item in scope.files
-        if is_source_path(item.path) and not _skipped(item.path)
+        if is_source_path(item.path)
+        and not _skipped(item.path)
+        and not is_inactive_manifest(item.path, active_reqs)
     }
-    model, status = threat_status(root, state_dir, None)
+    model, status = threat_status(root, state_dir, None, output_dir=output_dir, cwd=cwd)
     cited: list[str] = []
     if model is not None and status == "accepted":
         cited = sorted(path for path in model.cited_files() if path in allowed)
-    commit, git_ok = _threat_commit(root)
+    commit, git_ok = _threat_commit(root, state_dir if status == "accepted" else None)
     if git_ok and commit:
         changed = _git_paths(root, "diff", "--name-only", commit)
         untracked = _git_paths(root, "ls-files", "--others", "--exclude-standard")
@@ -107,9 +118,24 @@ def _keep(paths: list[str], allowed: set[str], earlier: list[str]) -> list[str]:
     return chosen
 
 
-def _threat_commit(repo: Path) -> tuple[str, bool]:
-    """Return the commit that last recorded the threat model, and whether git ran."""
+def _threat_commit(repo: Path, state_dir: Path | None = None) -> tuple[str, bool]:
+    """Return the commit when the threat model was accepted, and whether git ran."""
 
+    probe = _git(repo, "rev-parse", "--is-inside-work-tree")
+    if probe is None:
+        return "", False
+    if state_dir is not None:
+        import json
+
+        acc = acceptance_path(state_dir, repo)
+        if acc.is_file():
+            try:
+                record = json.loads(acc.read_text(encoding="utf-8"))
+                recorded = str(record.get("head_commit") or "").strip()
+                if recorded:
+                    return recorded, True
+            except (OSError, ValueError):
+                pass
     text = _git(repo, "log", "-1", "--format=%H", "--", "security-scan/threat-model.json")
     if text is None:
         return "", False

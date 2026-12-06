@@ -28,6 +28,7 @@ from silentblue.rank import case_id_for
 from silentblue.redact import configure_logging, redact
 from silentblue.report import _present, write_report
 from silentblue.runner import _assert_output_available, _require_repo
+from silentblue.workspace import manifest_dir_for
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ def run_ingest(
     *,
     repo: Path,
     sarif: Path,
+    output_dir: Path | None = None,
     manifest_dir: Path | None = None,
     cwd: Path | None = None,
     argv: list[str] | None = None,
@@ -69,14 +71,14 @@ def run_ingest(
     manifest_path: str | None = None
     try:
         root = _require_repo(repo)
-        _assert_output_available(root, "security-scan")
+        _assert_output_available(root, "security-scan", output_dir=output_dir, cwd=cwd)
         document = _load_sarif(sarif)
         findings, dropped, files, total_bytes = _collect(root, document)
         findings = _assign_ids(findings)
         findings = _ordered(findings)
         now = datetime.now(timezone.utc)
         report = _report(root, findings, dropped, files, total_bytes, now)
-        path = write_report(report, root, "security-scan", now)
+        path = write_report(report, root, "security-scan", now, output_dir=output_dir, cwd=cwd)
         finding_count = len(findings)
         dropped_count = len(dropped)
         findings_path = str(path)
@@ -90,9 +92,18 @@ def run_ingest(
         message = redact(str(exc))
         logger.exception("ingest failed")
     try:
+        resolved_manifest = (
+            manifest_dir
+            if manifest_dir is not None
+            else (
+                manifest_dir_for(repo, None, output_dir=output_dir, cwd=cwd)
+                if repo.expanduser().is_dir()
+                else (cwd or Path.cwd())
+            )
+        )
         manifest_path = str(
             write_manifest(
-                manifest_dir or cwd or Path.cwd(),
+                resolved_manifest,
                 {
                     "command": "ingest",
                     "argv": argv or [],

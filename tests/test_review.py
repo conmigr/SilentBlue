@@ -57,7 +57,7 @@ def test_a_model_finding_stays_until_a_real_line_clears_it(workspace):
         client=Once(json.dumps(observation)),
     )
     assert first.exit_code == 0
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     kept = [item for item in report["findings"] if item["origin"] == "assessment"]
     assert len(kept) == 1
     assert kept[0]["verdict"] == "latent"
@@ -81,7 +81,7 @@ def test_a_model_finding_stays_until_a_real_line_clears_it(workspace):
         client=Hold(),
     )
     assert second.exit_code == 0
-    again = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    again = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     still = [item for item in again["findings"] if item["origin"] == "assessment"]
     assert [item["case_id"] for item in still] == [case_id]
 
@@ -102,5 +102,5 @@ def test_a_model_finding_stays_until_a_real_line_clears_it(workspace):
         client=Clear(),
     )
     assert third.exit_code == 0
-    final = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    final = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert [item for item in final["findings"] if item["origin"] == "assessment"] == []

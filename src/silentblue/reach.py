@@ -13,7 +13,13 @@ import ast
 import re
 from pathlib import Path
 
-from silentblue.models import DroppedFinding, Finding
+from silentblue.manifests import (
+    RUNTIME_RUNNERS,
+    active_requirement_files,
+    import_roots_for,
+    is_inactive_manifest,
+)
+from silentblue.models import DroppedFinding, Finding, ScopeResult
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.roles import path_role
 
@@ -33,14 +39,49 @@ _REACH_RULES = frozenset(
     }
 )
 _UNTRUSTED = re.compile(
-    r"(?i)\b(?:request|input|argv|params|form|query|body|payload|user_input|args\.get)\b"
+    r"(?i)\b(?:request|req\.(?:query|body|params|headers)|input\s*\(|sys\.argv|argv|params|form|query|body|payload|user_input|args\.get)\b"
 )
 _CONFIG = re.compile(r"(?i)\b(?:os\.environ|getenv|config|settings)\b")
-_NAME = re.compile(r"(?i)(?:\+\s*([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
-_LOCAL_PARTS = frozenset({"scripts", "script", "tools", "tool", "probes", "probe", "bin"})
-_LOCAL_NAME = re.compile(r"(?i)^(probe|manual|smoke|check)_")
+_NAME = re.compile(r"(?i)(?:\+\s*([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}|%\s*\(?([A-Za-z_]\w*))")
+_PROBE_PARTS = frozenset({"probes", "probe", "fixtures", "fixture"})
+_PROBE_NAME = re.compile(r"(?i)^(?:probe|manual)_")
 _IMPORT = re.compile(r"(?im)^\s*(?:import|from)\s+([A-Za-z_][\w.]*)")
 _REQUIRE = re.compile(r"""(?i)(?:require\s*\(\s*['\"]([^'\"]+)['\"]|from\s+['\"]([^'\"]+)['\"])""")
+_ROUTE_DEC = re.compile(
+    r"(?i)(?:^|\.)(?:route|get|post|put|patch|delete|head|options|websocket|api_route|command|argument|option)$"
+)
+_SINK_CALLEES = frozenset(
+    {
+        "conn",
+        "connection",
+        "cursor",
+        "db",
+        "execute",
+        "executemany",
+        "executescript",
+        "query",
+        "eval",
+        "exec",
+        "system",
+        "popen",
+        "run",
+        "call",
+        "check_call",
+        "check_output",
+        "loads",
+        "load",
+        "os",
+        "subprocess",
+        "pickle",
+        "yaml",
+        "hmac",
+        "compare_digest",
+        "requests",
+        "httpx",
+        "urllib",
+        "urlopen",
+    }
+)
 
 HYGIENE_SENTENCE = (
     "The path is a test, a local script, or a manual probe. "
@@ -77,16 +118,19 @@ def apply_reach(
     repo: Path,
     findings: list[Finding],
     files: list[str],
+    scope: ScopeResult | None = None,
 ) -> tuple[list[Finding], list[DroppedFinding]]:
-    """Classify open rows. Already-clear rows move to the dropped list."""
+    """Classify open rows. Already-clear and inactive-manifest rows move to the dropped list."""
 
     root = repo.expanduser().resolve()
+    active_reqs = active_requirement_files(root, scope) if scope is not None else None
     sources = _sources(root, files)
+    ops_text = _ops_sources(root, files)
     calls = _calls(sources)
     kept: list[Finding] = []
     dropped: list[DroppedFinding] = []
     for finding in findings:
-        revised, gone = _one(root, finding, sources, calls)
+        revised, gone = _one(root, finding, sources, ops_text, calls, active_reqs)
         if gone is not None:
             dropped.append(gone)
             continue
@@ -98,19 +142,28 @@ def _one(
     repo: Path,
     finding: Finding,
     sources: dict[str, str],
+    ops_text: str,
     calls: dict[str, list[tuple[str, list[str]]]],
+    active_reqs: set[str] | None,
 ) -> tuple[Finding, DroppedFinding | None]:
     if finding.verdict == "already_clear":
         return finding, _drop(finding)
+    if is_inactive_manifest(finding.file, active_reqs):
+        return finding, DroppedFinding(
+            rule_id=finding.rule_id,
+            file=finding.file,
+            line=finding.line,
+            reason="inactive_manifest",
+        )
     package = finding.component.name if finding.component is not None else ""
     if finding.rule_id == "dependency-vulnerable" and package and package != finding.file:
-        if not _imported(sources, package):
+        if not _imported(sources, package, ops_text=ops_text):
             return finding, _drop(finding)
         return _guard(finding, sources), None
     if finding.rule_id == "hardcoded-secret":
         return _guard(finding, sources), None
     role = path_role(finding.file)
-    if role == "test" or _local(finding.file):
+    if role == "test" or _probe(finding.file):
         found = _control_elsewhere(finding.rule_id, sources, finding.file)
         return _mark(finding, "hygiene", HYGIENE_SENTENCE, production=found), None
     if role == "docs" and finding.origin != "assessment":
@@ -126,7 +179,7 @@ def _one(
     lines = text.splitlines()
     if finding.line < 1 or finding.line > len(lines):
         return _guard(finding, sources), None
-    entry = _entry(text, finding.line, calls)
+    entry = _entry(text, finding.line, calls, origin=finding.origin)
     if entry:
         return _guard(_note_entry(finding, entry), sources), None
     if scored:
@@ -196,13 +249,18 @@ def _mark(finding: Finding, verdict: str, sentence: str, *, production: bool = F
     description = finding.description.strip()
     if sentence not in description:
         description = f"{description} {sentence}".strip()
-    severity = "info" if verdict == "hygiene" else finding.severity
+    if verdict == "hygiene":
+        severity = "info"
+    elif verdict == "latent":
+        severity = "info" if finding.severity == "info" else "low"
+    else:
+        severity = finding.severity
     return finding.model_copy(
         update={
             "verdict": verdict,
             "description": description,
             "severity": severity,
-            "remediation": _viable_direction(verdict, finding.remediation, production=production),
+            "remediation": _viable_direction(verdict, finding.remediation, production=production, rule_id=finding.rule_id),
             "cvss_score": None,
             "cvss_vector": "",
             "cvss_version": "",
@@ -210,17 +268,28 @@ def _mark(finding: Finding, verdict: str, sentence: str, *, production: bool = F
     )
 
 
-def _viable_direction(verdict: str, current: str, *, production: bool = False) -> str:
+def _viable_direction(
+    verdict: str,
+    current: str,
+    *,
+    production: bool = False,
+    rule_id: str = "",
+) -> str:
     if verdict == "hygiene":
-        lead = "Leave this file. The repository intends this local behavior."
+        lead = "Test or local probe path."
         if production:
             lead += " The production path already has the control."
-        return lead + " Changing this test, script, or probe would break that run."
+        if rule_id in {"tls-verify-disabled", "debug-enabled"}:
+            return f"{lead} Confirm this exercises local fixtures only; keep verification enabled on production paths."
+        cleaned = current.strip()
+        if cleaned and not cleaned.startswith("Test or local probe path."):
+            return f"{lead} Confirm this exercises local fixtures only. If this helper supports production code: {cleaned}"
+        return f"{lead} Confirm this exercises local fixtures only."
     if verdict == "latent":
         return (
-            "Do not rewrite this call as a network fix. "
-            "No attacker-controlled value reaches it, so a patch here does not close a network path "
-            "and can change a run that is already doing what it should."
+            "No attacker-controlled value reaches this line in the current call graph. "
+            "Confirm callers stay constant or trusted config before changing working code; "
+            "parameterize or guard the call if an external route is wired to it later."
         )
     return current
 
@@ -234,29 +303,43 @@ def _drop(finding: Finding) -> DroppedFinding:
     )
 
 
-def _local(path: str) -> bool:
+def _probe(path: str) -> bool:
     parts = [part.lower() for part in path.replace("\\", "/").split("/") if part]
     name = parts[-1] if parts else ""
-    return any(part in _LOCAL_PARTS for part in parts[:-1]) or _LOCAL_NAME.search(name) is not None
+    return any(part in _PROBE_PARTS for part in parts[:-1]) or _PROBE_NAME.search(name) is not None
 
 
-def _entry(text: str, line_no: int, calls: dict[str, list[tuple[str, list[str]]]]) -> str:
+def _entry(
+    text: str,
+    line_no: int,
+    calls: dict[str, list[tuple[str, list[str]]]],
+    *,
+    origin: str = "detector",
+) -> str:
     """Name the entry that passes outside input. Empty means none reaches this line."""
 
     lines = text.splitlines()
     if line_no < 1 or line_no > len(lines):
         return ""
     line = lines[line_no - 1]
-    func = _enclosing(text, line_no)
+    func, is_route = _enclosing_detail(text, line_no)
     if _UNTRUSTED.search(line) and not _CONFIG.search(line):
         return func or f"line {line_no}"
-    names = [item for pair in _NAME.findall(line) for item in pair if item]
+    names = _line_identifiers(text, line_no, line)
+    if is_route and names:
+        return func or f"line {line_no}"
     if not names:
         return ""
     positions = _param_indexes(text, func, names) if func else []
     callers = calls.get(func, []) if func else []
-    if not callers or not positions:
+    if not callers:
+        if not positions:
+            return ""
+        if origin == "assessment":
+            return ""
         return f"the parameter {names[0]}"
+    if not positions:
+        return ""
     for caller, arguments in callers:
         for index in positions:
             if index >= len(arguments):
@@ -267,6 +350,30 @@ def _entry(text: str, line_no: int, calls: dict[str, list[tuple[str, list[str]]]
             if _UNTRUSTED.search(value) or not _literal_args(value):
                 return caller or f"the parameter {names[0]}"
     return ""
+
+
+def _line_identifiers(text: str, line_no: int, line: str) -> list[str]:
+    names = [item for group in _NAME.findall(line) for item in group if item]
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return list(dict.fromkeys(names))
+    for node in ast.walk(tree):
+        start = getattr(node, "lineno", 0)
+        end = getattr(node, "end_lineno", start)
+        if not (start and start <= line_no <= end):
+            continue
+        if isinstance(node, ast.Call):
+            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                for sub in ast.walk(arg):
+                    if isinstance(sub, ast.Name) and sub.id not in _SINK_CALLEES and sub.id not in {"True", "False", "None"}:
+                        names.append(sub.id)
+        elif isinstance(node, ast.Compare):
+            for part in [node.left, *node.comparators]:
+                for sub in ast.walk(part):
+                    if isinstance(sub, ast.Name) and sub.id not in _SINK_CALLEES and sub.id not in {"True", "False", "None"}:
+                        names.append(sub.id)
+    return [item for item in dict.fromkeys(names) if not _CONFIG.search(item)]
 
 
 def _literal_args(value: str) -> bool:
@@ -293,11 +400,17 @@ def _param_indexes(text: str, func: str, names: list[str]) -> list[int]:
 
 
 def _enclosing(text: str, line_no: int) -> str:
+    func, _route = _enclosing_detail(text, line_no)
+    return func
+
+
+def _enclosing_detail(text: str, line_no: int) -> tuple[str, bool]:
     try:
         tree = ast.parse(text)
     except SyntaxError:
-        return ""
+        return "", False
     found = ""
+    is_route = False
     best = 10**9
 
     class _Walk(ast.NodeVisitor):
@@ -308,16 +421,23 @@ def _enclosing(text: str, line_no: int) -> str:
             self._take(node)
 
         def _take(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            nonlocal found, best
+            nonlocal found, is_route, best
             end = node.end_lineno or node.lineno
             span = end - node.lineno
             if node.lineno <= line_no <= end and span < best:
                 found = node.name
+                is_route = any(_is_route_decorator(dec) for dec in node.decorator_list)
                 best = span
             self.generic_visit(node)
 
     _Walk().visit(tree)
-    return found
+    return found, is_route
+
+
+def _is_route_decorator(dec: ast.expr) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    unparsed = ast.unparse(target)
+    return _ROUTE_DEC.search(unparsed) is not None
 
 
 def _sources(repo: Path, files: list[str]) -> dict[str, str]:
@@ -382,16 +502,40 @@ def _callee(func: ast.expr) -> str:
     return ""
 
 
-def _imported(sources: dict[str, str], name: str) -> bool:
-    root = name.split(".")[0].lower().replace("-", "_")
-    if not root:
+def _ops_sources(repo: Path, files: list[str]) -> str:
+    chunks: list[str] = []
+    for relative in files:
+        name = relative.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name in {"dockerfile", "containerfile", "procfile", "makefile", "pyproject.toml"} or "/.github/workflows/" in f"/{relative.replace(chr(92), '/')}":
+            text = _read(repo, relative)
+            if text:
+                chunks.append(text)
+    return "\n".join(chunks)
+
+
+def _imported(sources: dict[str, str], name: str, *, ops_text: str = "") -> bool:
+    roots = {item.lower() for item in import_roots_for(name) if item}
+    if not roots:
         return False
+    lowered_name = name.strip().lower()
     for text in sources.values():
         for match in _IMPORT.finditer(text):
-            if match.group(1).split(".")[0].lower() == root:
+            mod = match.group(1).split(".")[0].lower()
+            if mod in roots:
                 return True
         for match in _REQUIRE.finditer(text):
-            imported = (match.group(1) or match.group(2) or "").split("/")[0].lower()
-            if imported == name.lower() or imported.replace("-", "_") == root:
+            raw_imp = (match.group(1) or match.group(2) or "").strip()
+            if not raw_imp:
+                continue
+            if raw_imp.startswith("@"):
+                parts = raw_imp.split("/")
+                pkg = "/".join(parts[:2]).lower() if len(parts) >= 2 else raw_imp.lower()
+            else:
+                pkg = raw_imp.split("/")[0].lower()
+            if pkg == lowered_name or pkg.replace("-", "_") in roots:
                 return True
+    if lowered_name in RUNTIME_RUNNERS and ops_text:
+        pattern = re.compile(rf"\b{re.escape(lowered_name)}\b", re.IGNORECASE)
+        if pattern.search(ops_text):
+            return True
     return False

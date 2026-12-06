@@ -37,10 +37,11 @@ def test_batch_scans_each_repo_and_records_failures(workspace):
     summary = json.loads(Path(result.summary_path).read_text(encoding="utf-8"))
     assert summary["command"] == "batch"
     assert summary["model_calls"] == 0
-    report = json.loads((good / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["scans"] / "good" / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["profile"] == "detect"
     assert report["metrics"]["model_calls"] == 0
-    assert not (empty / "security-scan").exists()
+    assert not (good / "security-scan").exists()
+    assert not (workspace["scans"] / "empty" / "security-scan").exists()
 
 
 def test_empty_list_exits_2(workspace):

@@ -49,7 +49,8 @@ def test_symlink_escape_is_not_opened(workspace):
         manifest_dir=workspace["manifests"],
     )
     assert result.exit_code == 0
-    report = (repo / "security-scan" / "findings.json").read_text(encoding="utf-8")
+    assert not (repo / "security-scan").exists()
+    report = (workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
     assert "linked/evil.py" not in report
     assert "evil.py" not in report
     assert "directory-secret-value" not in report
@@ -72,7 +73,8 @@ def test_output_symlink_is_refused(workspace):
     external = workspace["root"] / "external"
     external.mkdir()
     (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
-    link_directory(repo / "security-scan", external)
+    workspace["out"].mkdir(parents=True, exist_ok=True)
+    link_directory(workspace["out"] / "security-scan", external)
     result = run_scan(
         repo=repo,
         state_dir=workspace["state"],
@@ -93,4 +95,13 @@ def test_state_directory_inside_repo_is_refused(workspace):
     )
     assert result.exit_code == 2
     assert "state directory" in result.message
-    assert not (repo / "security-scan" / "findings.json").exists()
+    assert not (workspace["out"] / "security-scan" / "findings.json").exists()
+
+    inside_out = run_scan(
+        repo=repo,
+        state_dir=workspace["state"],
+        output_dir=repo / "out",
+        manifest_dir=workspace["manifests"],
+    )
+    assert inside_out.exit_code == 2
+    assert "output directory" in inside_out.message

@@ -113,7 +113,7 @@ def test_format_selection_writes_only_the_requested_files(tmp_path):
     repo.mkdir()
     when = datetime(2026, 11, 18, tzinfo=timezone.utc)
     write_report(_report(), repo, "security-scan", when, formats={"html", "pdf"})
-    directory = repo / "security-scan"
+    directory = tmp_path / "scans" / "repo" / "security-scan"
     assert list(directory.glob("*_report.html"))
     assert list(directory.glob("*_report.pdf"))
     assert not (directory / "findings.json").exists()
@@ -126,7 +126,7 @@ def test_yaml_matches_findings_json(tmp_path):
     repo.mkdir()
     when = datetime(2026, 11, 18, tzinfo=timezone.utc)
     write_report(_report(), repo, "security-scan", when, formats={"json", "yaml"})
-    directory = repo / "security-scan"
+    directory = tmp_path / "scans" / "repo" / "security-scan"
     loaded = yaml.safe_load(next(directory.glob("*_report.yaml")).read_text(encoding="utf-8"))
     raw = json.loads((directory / "findings.json").read_text(encoding="utf-8"))
     assert loaded == raw
@@ -137,7 +137,7 @@ def test_default_formats_omit_yaml(tmp_path):
     repo.mkdir()
     when = datetime(2026, 11, 18, tzinfo=timezone.utc)
     write_report(_report(), repo, "security-scan", when)
-    directory = repo / "security-scan"
+    directory = tmp_path / "scans" / "repo" / "security-scan"
     assert (directory / "findings.json").is_file()
     assert list(directory.glob("*_report.yaml")) == []
     assert list(directory.glob("*_report.md"))

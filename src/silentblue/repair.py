@@ -91,7 +91,7 @@ def upgrade_remediation(
             f"{version} is already outside that range. The finding is already clear. "
             f"Do not delete {name}. {relation} {_SAFETY}"
         )
-    if reason == "unordered" or not fixed:
+    if not fixed:
         return (
             f"{lead}\n\n"
             f"{advisory_id} does not name a fixed version for {ecosystem} {name} {version}. "

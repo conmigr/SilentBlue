@@ -12,6 +12,36 @@ python -m silentblue doctor
 
 `python` and `python3` can be different programs. Certificates, `certifi`, and `SILENTBLUE_API_KEY` apply only to the program that printed the path. Quit the session after you change `.env` or install certificates, then start it again. A value already set in the terminal is kept. A `.env` inside the repository being scanned is ignored. Put the file in the Silent Blue directory, or in `~/.silentblue/.env`. That path is the home directory on Windows, macOS, and Linux. On Windows it is the user profile, and Python accepts the `~` spelling.
 
+## Where reports and manifests are stored
+
+Silent Blue never writes reports, threat models, remediation cases, or run manifests inside the repository being scanned. By default, outputs for `--repo C:\path\to\RodiumRoot` are written under `./scans/RodiumRoot/`:
+
+- `scans/RodiumRoot/security-scan/findings.json` — typed JSON record
+- `scans/RodiumRoot/security-scan/latest.html` and `latest.md` — canonical copies of the latest run
+- `scans/RodiumRoot/security-scan/<repo>_<timestamp>_report.*` — timestamped reports (prior runs automatically rotate into `scans/RodiumRoot/security-scan/history/`)
+- `scans/RodiumRoot/security-scan/threat-model.json` and `threat-model.html` — threat model draft
+- `scans/RodiumRoot/security-remediation/sb1_<case>.json` — remediation case files
+- `scans/RodiumRoot/run_manifest_*.json` — run manifests
+
+Override the base `./scans` directory with `--output-dir <dir>` on the command line or `SILENTBLUE_OUTPUT_DIR=<dir>` in `.env`. If two different repositories share the same folder name, Silent Blue automatically separates the second workspace as `scans/<name>-<hash>/`.
+
+## Old findings remain or you want a clean rescan
+
+When you fix a line, delete a file, or update Silent Blue, follow-up scans automatically evict stale carried findings and invalidate outdated checkpoints (via live source-line matching and `ruleset_digest`). Earlier timestamped `*_report.*` files are moved into `scans/<repo>/security-scan/history/` so `latest.html` and `latest.md` always reflect the newest run.
+
+When you want to force a clean slate explicitly:
+
+- **Rescan from scratch without keeping prior findings or checkpoints:**
+  - Command line: `python -m silentblue scan --repo C:\path\to\repo --fresh` (add `--profile assess` or `--osv` as needed; `--fresh` cannot be combined with `--resume`).
+  - Session: `/scan fresh`, `/scan assess fresh`, `/scan osv fresh`, or `/scan assess osv fresh`.
+- **Delete all generated reports, history, remediation cases, manifests, and checkpoints for a repository:**
+  - Command line: `python -m silentblue clean --repo C:\path\to\repo` (keeps `threat-model.json` unless `--all` is passed).
+  - Session: `/clean`.
+
+## Backup or extra requirements files were skipped
+
+Backup, archive, dated, and unreferenced manifest snapshots—such as `requirements_backup.txt`, `requirements.old`, `requirements_2024.txt`, or an unreferenced `requirements_extra.txt` sitting beside `requirements.txt`—are closed automatically as `inactive_manifest` so stale files do not produce dependency or unpinned findings. If a custom requirements file is genuinely used in production, reference it in `Dockerfile`, `Containerfile`, `Makefile`, `pyproject.toml`, `tox.ini`, CI workflows, shell scripts, or via `-r` from `requirements.txt`.
+
 ## CA bundle missing
 
 `CA bundle: missing` means this Python cannot verify HTTPS. The OSV request is not sent. Detect findings are still written, and `Advisories` stays `degraded` if a scan continued.
@@ -30,17 +60,17 @@ The query is one HTTPS POST to `SILENTBLUE_OSV_URL`. When that variable is unset
 
 ## OSV finished with no advisory rows
 
-`Advisories: queried` and `No OSV findings` means the query finished. None of the versions that were sent had an advisory.
+`Advisories: queried` and `No OSV findings` means the query finished. Either none of the queried versions had an advisory, or the affected package is not imported by runtime code (recorded under Dropped as `already_clear`).
 
-A version range is sent only when a lockfile resolves it. `node_modules` is not walked. An exact pin is sent only when that directory has no lockfile. `Packages: 0` on the preview means nothing was declared in a form OSV can query. The check can still complete.
+A version range is sent only when an active lockfile resolves it. `node_modules` is not walked. An exact pin is sent only when that directory has no lockfile. `Packages: 0` on the preview means nothing was declared in an active manifest or lockfile in a form OSV can query.
 
 ## OSV rows are gone
 
-`show osv findings` reads the latest `findings.json`. Restarting `run` keeps the advisory rows when the resolved packages still match the last query. The scan message says they were kept.
+`show osv findings` reads the latest `scans/<repo>/security-scan/findings.json`. Restarting `run` keeps the advisory rows when the tool version, `ruleset_digest`, and resolved packages still match the last query. The scan message says they were kept.
 
-`/scan` or `/scan assess` without `osv` replaces that file and drops the rows. `/scan resume` does not query OSV and does not keep the rows. The timestamped Markdown, HTML, SARIF, and PDF from the earlier scan remain in `security-scan`.
+`/scan` or `/scan assess` without `osv` replaces `findings.json` and drops the rows. `/scan resume` does not query OSV and does not keep the rows. Earlier timestamped Markdown, HTML, SARIF, and PDF files are archived in `scans/<repo>/security-scan/history/`.
 
-Type `/scan osv` and then `yes` to query again. A report written before the package fingerprint was stored says the package set was not recorded. One `/scan osv` after that records it.
+Type `/scan osv` and then `yes` to query again.
 
 ## Which model is configured
 
@@ -56,7 +86,7 @@ Inside `run`, ask `what model am I using?`. `/status` and `python -m silentblue 
 
 Exit 2 means the run was refused before a report. Exit 1 with `assessment degraded` means the report was written and a model call failed. The finish line names the failure: `credential`, `unreachable`, `endpoint error`, or `empty reply`. `model endpoint rejected the credential` is the key. `model endpoint was unreachable` is the network or `SILENTBLUE_BASE_URL`.
 
-`The model was not called` means this scan made no request. `The model ran and returned no token counts` means the replies arrived without usage. `N calls returned tokens` means the model answered. `assessment gaps added: 0` with `Model review complete` means the model read the list and named no new gap. `model review incomplete` means at least one list path was not read. The process exits 1, the title says Partial, and the next step is `/scan resume`. An open product gap also exits 1 with `release gate`. A test secret, a specimen, and a docs row do not. A reply that is not a JSON object is retried once and then skipped with a reason. A budget stop is not retried. Neither one removes a finding already on the report. An empty observations array means those files were read. A cited file and line is kept on the first reply. It stays open until a later reply cites a line that is still in the file. Replies are saved, redacted, under the state directory in `reviews/`, outside the repository. A fenced JSON object, a string line number, `path` in place of `file`, and the older `gaps` shape are accepted. The summary states detector count, OSV count, and list paths read.
+`The model was not called` means this scan made no request. `The model ran and returned no token counts` means the replies arrived without usage. `N calls returned tokens` means the model answered. `assessment gaps added: 0` with `Model review complete` means the model read the list and named no new gap. `model review incomplete` means at least one list path was not read. The process exits 1, the title says Partial, and the next step is `/scan resume`. An open non-latent product gap also exits 1 with `release gate`. A test secret, a specimen, a docs row, and a `latent` row do not.
 
 `/model draft` makes no model call. `/model draft assess` and `/scan assess` ask for `yes` before they spend.
 
@@ -68,21 +98,21 @@ Exit 2 means the run was refused before a report. Exit 1 with `assessment degrad
 
 ## The threat model did not change the report
 
-A draft stays in the repository and does not reorder findings. `/model accept` records the hash outside the repository. `/status` then shows `threat model  accepted`.
+A draft lives in `scans/<repo>/security-scan/threat-model.json` outside the repository and does not reorder findings until accepted. `/model accept` records the hash (and current git `HEAD` commit) under the state directory. `/status` then shows `threat model  accepted`.
 
-`stale` means the draft changed, or a cited file is no longer in scope. Severity order returns. Draft again, then accept again. Accepting the old draft keeps that draft and leaves new advisory rows uncited.
+`stale` means the draft changed, or a cited file is no longer in scope. Severity order returns. Draft again, then accept again.
 
 ## Directories were left out
 
-`show exclusions` lists every directory name the scan leaves out, then the ones that exist in this repository. `.claude`, `.cursor`, `.agents`, and `backups` are on that list, along with `.git`, `node_modules`, virtualenv directories, and the report directory. A file inside one of those directories is not a finding and is not sent to the model. `/exclusions` is the same command.
+`show exclusions` lists every directory name the scan leaves out, then the ones that exist in this repository. `.claude`, `.cursor`, `.agents`, `scans`, and `backups` are on that list, along with `.git`, `node_modules`, virtualenv directories, and legacy `security-scan` / `security-remediation` folders. A file inside one of those directories is not a finding and is not sent to the model. `/exclusions` is the same command.
 
-`/skills` lists the procedures shipped with the harness. `/skill detect` prints one procedure. The session does not run the steps by itself. `/triage` lists decisions you have already recorded. An empty list is normal. A scan does not run triage, and the prompt does not ask you to. `/triage assign` names an owner. `/triage accept` stores an accepted risk outside the repository until the date you give. The finding stays in the report. On that date it is open again. `remediate` skips it until then. `/triage confirm` is only for a `hardcoded-secret` on a test path. The Other open rows table says `Confirm the value cannot authenticate` when that confirm is missing, `Owner confirmed` when the line hash still matches, and `Line changed` when it does not. A specimen row says `Specimen`. There is no confirm command for it. An unfinished review says to resume. That is not a triage prompt.
+`/skills` lists the procedures shipped with the harness. `/skill detect` prints one procedure. The session does not run the steps by itself. `/triage` lists decisions you have already recorded. `/triage assign` names an owner. `/triage accept` stores an accepted risk outside the repository until the date you give. `/triage confirm` is only for a `hardcoded-secret` on a test path.
 
-A detect report includes a coverage ledger. Saturated means every in-scope file was checked or has a skip reason. An assess review has a second ledger. Unread paths leave model coverage unsaturated and the title Partial. The detector ledger can stay saturated on that same run. A confirmed deploy checks HSTS, the content-type and frame headers, and cookie flags on the one response. A header that is present is a passed check. A missing header is a finding. That check does not prove the control stops an attack.
+A detect report includes a coverage ledger. Saturated means every in-scope file was checked or has a skip reason. An assess review has a second ledger. Unread paths leave model coverage unsaturated and the title Partial.
 
 ## The report was refused or empty
 
-An empty scope exits 2 and writes no report. `hollow` means no source was sent for review. A linked `security-scan` directory exits 2 and is not followed. The state directory, `SILENTBLUE_STATE_DIR` or `~/.silentblue/state`, must sit outside the repository. `~/.silentblue` is the home directory on Windows, macOS, and Linux.
+An empty scope exits 2 and writes no report. `hollow` means no source was sent for review. Any `--output-dir`, `--state-dir`, `--manifest-dir`, `--config`, or `--findings` path inside the repository, or behind a symlink/junction, exits 2 and is not followed. `~/.silentblue` is the home directory on Windows, macOS, and Linux.
 
 ## Deploy made no request
 

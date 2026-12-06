@@ -269,8 +269,10 @@ def _is_comment(line: str) -> bool:
 def is_document(path: str) -> bool:
     """True for prose the execution rules should not score."""
 
+    from silentblue.manifests import is_inactive_manifest, is_requirement_candidate
+
     name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if name.startswith("requirements") or name in {"constraints.txt", "pipfile"}:
+    if name == "pipfile" or (is_requirement_candidate(path) and not is_inactive_manifest(path)):
         return False
     return _suffix(path) in _DOC_EXT
 

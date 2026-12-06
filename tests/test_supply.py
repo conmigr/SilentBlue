@@ -235,7 +235,7 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
     )
     assert result.exit_code == 1
     assert "release gate:" in result.message
-    report = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["schema_version"] == "1.1"
     assert report["advisories"] == "queried"
     vulns = [item for item in report["findings"] if item["rule_id"] == "dependency-vulnerable"]
@@ -249,7 +249,7 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
     assert first["component"]["purl"] == "pkg:pypi/requests@2.32.3"
     assert first["component"]["fixed_version"] == "2.32.4"
     assert first["component"]["relationship"] == "direct"
-    markdown = next((repo / "security-scan").glob("*_report.md")).read_text(encoding="utf-8")
+    markdown = next((workspace["out"] / "security-scan").glob("*_report.md")).read_text(encoding="utf-8")
     assert f"9.8 {_VECTOR}" in markdown
     assert "**Component:** PyPI requests 2.32.3" in markdown
     assert "**Fixed version:** 2.32.4" in markdown
@@ -278,7 +278,7 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
         advisory_fetch=fail,
     )
     assert failed.exit_code == 1
-    again = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    again = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert again["advisories"] == "degraded"
 
 
@@ -299,7 +299,7 @@ def test_unpinned_packages_are_not_sent(workspace, monkeypatch):
     )
     assert result.exit_code == 1
     assert "release gate:" in result.message
-    report = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["advisories"] == "queried"
     assert any(item["rule_id"] == "dependency-unpinned" for item in report["findings"])
     assert not any(item["rule_id"] == "dependency-vulnerable" for item in report["findings"])
@@ -335,7 +335,7 @@ def test_opening_scan_keeps_osv_rows_when_the_packages_match(workspace, monkeypa
     )
     assert queried.exit_code == 1
     assert "release gate:" in queried.message
-    stored = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    stored = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert len(stored["advisory_fingerprint"]) == 64
     kept = run_scan(
         repo=repo,
@@ -346,7 +346,7 @@ def test_opening_scan_keeps_osv_rows_when_the_packages_match(workspace, monkeypa
     assert kept.exit_code == 1
     assert "release gate:" in kept.message
     assert "Kept from the last OSV query" in kept.message
-    report = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["advisories"] == "queried"
     assert any(item["advisory_id"] == "GHSA-aaaa-bbbb-cccc" for item in report["findings"])
     replaced = run_scan(
@@ -355,7 +355,7 @@ def test_opening_scan_keeps_osv_rows_when_the_packages_match(workspace, monkeypa
         manifest_dir=workspace["manifests"],
     )
     assert replaced.exit_code == 0
-    dropped = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    dropped = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert dropped["advisories"] == "off"
     assert not any(item["rule_id"] == "dependency-vulnerable" for item in dropped["findings"])
 
@@ -380,7 +380,7 @@ def test_opening_scan_drops_osv_rows_when_the_packages_change(workspace, monkeyp
         retain_advisories=True,
     )
     assert "resolved packages changed" in kept.message
-    report = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["advisories"] == "off"
     assert not any(item["rule_id"] == "dependency-vulnerable" for item in report["findings"])
 
@@ -397,7 +397,7 @@ def test_opening_scan_drops_osv_rows_when_the_package_set_was_not_recorded(works
         osv=True,
         advisory_fetch=_advisory_fetch,
     )
-    path = repo / "security-scan" / "findings.json"
+    path = workspace["out"] / "security-scan" / "findings.json"
     stored = json.loads(path.read_text(encoding="utf-8"))
     stored["advisory_fingerprint"] = ""
     path.write_text(json.dumps(stored), encoding="utf-8")

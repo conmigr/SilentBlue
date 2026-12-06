@@ -73,7 +73,7 @@ def test_confirmed_gap_carries_playbook_line_and_verdict(workspace):
     )
     assert result.exit_code == 1
     assert "release gate:" in result.message
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assessed = [item for item in report["findings"] if item["origin"] == "assessment"]
     assert len(assessed) == 1
     gap = assessed[0]
@@ -87,7 +87,7 @@ def test_confirmed_gap_carries_playbook_line_and_verdict(workspace):
     assert gap["category"] == "injection"
     assert report["metrics"]["model_review"] == "complete"
     assert report["hollow"] is False
-    markdown = next((workspace["repo"] / "security-scan").glob("*_report.md")).read_text(encoding="utf-8")
+    markdown = next((workspace["out"] / "security-scan").glob("*_report.md")).read_text(encoding="utf-8")
     assert "**Description:**" in markdown
     assert "**Remediation:**" in markdown
     assert "**Playbook:** injection" in markdown
@@ -129,7 +129,7 @@ def test_bad_line_is_dropped(workspace):
     )
     assert result.exit_code == 1
     assert "product gap" in result.message
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert all(item["line"] != 99 for item in report["findings"])
     assert any(item["reason"] == "line_out_of_range" for item in report["dropped"])
 
@@ -168,7 +168,7 @@ def test_an_empty_model_reply_is_not_labeled_unparseable(workspace):
         profile="assess",
         client=Empty(),
     )
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert result.exit_code == 1
     assert "empty reply" in result.message
     assert report["metrics"]["model_review"] == "incomplete"
@@ -179,7 +179,7 @@ def test_invalid_json_leaves_the_review_incomplete(workspace):
     result, _client = _scan(workspace, "value = 1\n", ["not json", "not json"], name="app.py")
     assert result.exit_code == 1
     assert "release gate: model review incomplete" in result.message
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["findings"] == []
     assert report["hollow"] is False
     assert report["metrics"]["model_review"] == "incomplete"
@@ -200,7 +200,7 @@ def test_empty_observations_still_reads_the_file(workspace):
         [json.dumps({"observations": []}), json.dumps({"observations": []})],
     )
     assert result.exit_code == 0
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["findings"] == []
     assert report["hollow"] is False
     assert report["metrics"]["model_calls"] == 2
@@ -225,7 +225,7 @@ def test_assess_without_a_key_writes_no_report(workspace, monkeypatch):
     )
     assert result.exit_code == 2
     assert "SILENTBLUE_API_KEY" in result.message
-    assert not (workspace["repo"] / "security-scan").exists()
+    assert not (workspace["out"] / "security-scan").exists()
 
 
 def test_endpoint_must_be_http(tmp_path):

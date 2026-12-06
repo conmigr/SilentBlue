@@ -13,6 +13,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from silentblue.manifests import is_inactive_manifest
 from silentblue.paths import is_reparse_point, is_within
 
 _LOCK_CAP = 20 * 1024 * 1024
@@ -29,7 +30,12 @@ _SKIP_DIRS = frozenset(
         "build",
         "security-scan",
         "security-remediation",
+        "scans",
         ".silentblue",
+        ".claude",
+        ".cursor",
+        ".agents",
+        "backups",
     }
 )
 _YARN_VERSION = re.compile(r'^\s*version:?\s+"?([^"\s]+)"?\s*$')
@@ -79,6 +85,8 @@ def resolved_packages(repo: Path) -> list[ResolvedPackage]:
             if text is None:
                 continue
             relative = path.relative_to(root).as_posix()
+            if is_inactive_manifest(relative):
+                continue
             found.extend(_parse(root, relative, lowered, text))
     return found
 

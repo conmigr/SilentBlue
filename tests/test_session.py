@@ -89,8 +89,8 @@ def test_scan_osv_waits_for_yes(workspace):
     assert "Cancelled." in text
 
 
-def _inject_osv(repo) -> None:
-    path = repo / "security-scan" / "findings.json"
+def _inject_osv(out_dir) -> None:
+    path = out_dir / "security-scan" / "findings.json"
     report = FinalReport.model_validate_json(path.read_text(encoding="utf-8"))
     advisory = Finding(
         case_id="sb1_" + "cd" * 16,
@@ -137,7 +137,9 @@ def test_show_exclusions_names_directories_present_here(workspace):
     assert "backups" in policy
     assert ".cursor" in present
     assert "backups" in present
-    assert "security-scan" in present
+    assert "security-scan" not in present
+    assert not (repo / "security-scan").exists()
+    assert (workspace["out"] / "security-scan").exists()
     assert ".claude" not in present
 
 
@@ -156,7 +158,7 @@ def test_findings_count_by_category_then_filter(workspace):
     def reader() -> str:
         nonlocal injected
         if not injected:
-            _inject_osv(repo)
+            _inject_osv(workspace["out"])
             injected = True
         return next(pending)
 
@@ -189,7 +191,7 @@ def test_show_osv_findings_lists_only_advisories(workspace):
     def reader() -> str:
         nonlocal injected
         if not injected:
-            _inject_osv(repo)
+            _inject_osv(workspace["out"])
             injected = True
         return next(pending)
 
@@ -231,7 +233,7 @@ def test_accept_reorders_and_a_edit_is_stale(workspace):
         state_dir=workspace["state"],
         manifest_dir=workspace["manifests"],
     )
-    report = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert result.exit_code == 1
     assert "release gate:" in result.message
     assert report["threat_model"] == "accepted"
@@ -242,7 +244,7 @@ def test_accept_reorders_and_a_edit_is_stale(workspace):
     assert model.status == "draft"
     save_model(repo, model.model_copy(update={"assumptions": ["The API sets the cookie."]}))
     run_scan(repo=repo, state_dir=workspace["state"], manifest_dir=workspace["manifests"])
-    stale = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    stale = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert stale["threat_model"] == "stale"
     assert all(item["threat_note"] == "" for item in stale["findings"])
 
@@ -424,7 +426,7 @@ def test_a_restart_shows_the_kept_osv_findings(workspace, monkeypatch):
 def test_a_file_cannot_accept_itself(workspace):
     repo = _repo(workspace)
     run_scan(repo=repo, state_dir=workspace["state"], manifest_dir=workspace["manifests"])
-    report = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     from datetime import datetime, timezone
 
     from silentblue.threat import draft_from_findings
@@ -438,10 +440,10 @@ def test_a_file_cannot_accept_itself(workspace):
     )
     model = model.model_copy(update={"status": "accepted"})
     save_model(repo, model)
-    stored = json.loads((repo / "security-scan" / "threat-model.json").read_text(encoding="utf-8"))
+    stored = json.loads((workspace["out"] / "security-scan" / "threat-model.json").read_text(encoding="utf-8"))
     assert stored["status"] == "draft"
     run_scan(repo=repo, state_dir=workspace["state"], manifest_dir=workspace["manifests"])
-    again = json.loads((repo / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    again = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert again["threat_model"] == "draft"
     assert all(item["threat_note"] == "" for item in again["findings"])
 

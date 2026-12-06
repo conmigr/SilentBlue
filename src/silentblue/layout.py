@@ -40,10 +40,13 @@ HELP_SCAN = """\
 Scan
 
   /scan                 Run a detect scan
+  /scan fresh           Detect from scratch, ignoring prior results
   /scan osv             Detect, then query OSV. Asks first
   /scan assess          Assess. Prints the estimate and asks first
+  /scan assess fresh    Assess from scratch, ignoring prior results. Asks first
   /scan assess osv      Assess, then query OSV. Asks first
   /scan resume          Continue an assess scan from the last finished unit
+  /clean                Clear prior scan reports, cases, and checkpoints
   /deploy               Review deployment files. Asks first
 """
 
@@ -191,9 +194,12 @@ def finding_view(repo_name: str, number: int, finding: Finding) -> list[str]:
         if finding.verdict == "latent"
         else (finding.verdict or "detector")
     )
-    score = "none"
-    if finding.cvss_score is not None and finding.cvss_vector:
-        score = f"{finding.cvss_score:.1f} {finding.cvss_vector}"
+    score = "unrated by upstream advisory" if finding.rule_id == "dependency-vulnerable" else "none"
+    if finding.cvss_score is not None:
+        if finding.cvss_vector:
+            score = f"{finding.cvss_score:.1f} {finding.cvss_vector}"
+        else:
+            score = f"{finding.cvss_score:.1f} (CVSS {finding.cvss_version or '3.1'})"
     lines = [
         f"{accent(shown)}  {severity(finding.severity)}",
         "",
