@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from silentblue.errors import UsageError
 from silentblue.models import Finding
 from silentblue.paths import is_reparse_point, is_within
+from silentblue.workspace import assert_workspace_subdir, ensure_repo_workspace, report_dir_for
 
 MODEL_FILENAME = "threat-model.json"
 HTML_FILENAME = "threat-model.html"
@@ -214,12 +215,22 @@ class ThreatModel(BaseModel):
         return f"Asset: {asset.name}. Boundary: {boundary.name}."
 
 
-def model_path(repo: Path) -> Path:
-    return repo / _DIRNAME / MODEL_FILENAME
+def model_path(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    return report_dir_for(repo, _DIRNAME, output_dir=output_dir, cwd=cwd) / MODEL_FILENAME
 
 
-def html_path(repo: Path) -> Path:
-    return repo / _DIRNAME / HTML_FILENAME
+def html_path(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    return report_dir_for(repo, _DIRNAME, output_dir=output_dir, cwd=cwd) / HTML_FILENAME
 
 
 def draft_from_findings(
@@ -275,16 +286,21 @@ def draft_from_findings(
     )
 
 
-def save_model(repo: Path, model: ThreatModel) -> Path:
-    """Write the draft JSON and HTML inside the repository report directory."""
+def save_model(
+    repo: Path,
+    model: ThreatModel,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Write the draft JSON and HTML in the external report workspace."""
 
-    root = repo.resolve()
-    directory = root / _DIRNAME
-    if is_reparse_point(directory) or (directory.exists() and not directory.is_dir()):
-        raise UsageError("report directory must be a real directory inside the repository")
+    root = repo.expanduser().resolve()
+    ws = ensure_repo_workspace(root, output_dir=output_dir, cwd=cwd)
+    directory = assert_workspace_subdir(root, ws, _DIRNAME, label="report directory")
     directory.mkdir(parents=True, exist_ok=True)
-    if is_reparse_point(directory) or not is_within(root, directory):
-        raise UsageError("report directory must be a real directory inside the repository")
+    if is_reparse_point(directory) or is_within(root, directory.resolve()):
+        raise UsageError("report directory must be outside the repository")
     stored = model.model_copy(update={"status": "draft"})
     payload = json.dumps(stored.model_dump(mode="json"), indent=2) + "\n"
     path = directory / MODEL_FILENAME
@@ -293,10 +309,18 @@ def save_model(repo: Path, model: ThreatModel) -> Path:
     return path
 
 
-def load_model(repo: Path) -> ThreatModel | None:
+def load_model(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> ThreatModel | None:
     """Load a draft. A status value inside the file is ignored."""
 
-    path = model_path(repo)
+    try:
+        path = model_path(repo, output_dir=output_dir, cwd=cwd)
+    except UsageError:
+        return None
     if not path.is_file() or is_reparse_point(path):
         return None
     try:
@@ -327,26 +351,49 @@ def acceptance_path(state_dir: Path, repo: Path) -> Path:
 
 
 def accept_model(repo: Path, state_dir: Path, model: ThreatModel) -> str:
-    """Record the draft hash outside the repository."""
+    """Record the draft hash (and current git HEAD if any) outside the repository."""
+
+    import subprocess
 
     if is_within(repo.resolve(), state_dir.resolve()):
         raise UsageError("state directory must be outside the repository")
     digest = model_hash(model)
+    head_commit = ""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo.resolve()), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if completed.returncode == 0:
+            head_commit = completed.stdout.strip()
+    except OSError:
+        head_commit = ""
     path = acceptance_path(state_dir, repo)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "repo": str(repo.resolve()),
         "model_sha256": digest,
         "model_file": MODEL_FILENAME,
+        "head_commit": head_commit,
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
     return digest
 
 
-def threat_status(repo: Path, state_dir: Path, scope_files: set[str] | None) -> tuple[ThreatModel | None, str]:
+def threat_status(
+    repo: Path,
+    state_dir: Path,
+    scope_files: set[str] | None,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[ThreatModel | None, str]:
     """Return the draft and none, draft, accepted, or stale."""
 
-    model = load_model(repo)
+    model = load_model(repo, output_dir=output_dir, cwd=cwd)
     if model is None:
         return None, "none"
     path = acceptance_path(state_dir, repo)
@@ -382,11 +429,18 @@ def apply_threat(
     ]
 
 
-def priority_bands(repo: Path, state_dir: Path, scope) -> dict[str, int]:
+def priority_bands(
+    repo: Path,
+    state_dir: Path,
+    scope,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> dict[str, int]:
     """Files an accepted model wants read first, then files that already have a gap."""
 
     scope_files = {item.path for item in scope.files}
-    model, status = threat_status(repo, state_dir, scope_files)
+    model, status = threat_status(repo, state_dir, scope_files, output_dir=output_dir, cwd=cwd)
     if model is None or status != "accepted":
         return {}
     from silentblue.detectors import detect

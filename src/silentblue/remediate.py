@@ -34,6 +34,7 @@ from silentblue.redact import configure_logging, redact
 from silentblue.runner import _model_client, _prepare_model, _require_repo
 from silentblue.triage import accepted_case_ids
 from silentblue.runtime import StageContext
+from silentblue.workspace import manifest_dir_for, remediation_dir_for
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ def run_remediate(
     fix: bool = False,
     findings: Path | None = None,
     config_path: Path | None = None,
+    output_dir: Path | None = None,
     manifest_dir: Path | None = None,
     cwd: Path | None = None,
     argv: list[str] | None = None,
@@ -108,8 +110,8 @@ def run_remediate(
         load_operator_env(root, cwd or Path.cwd())
         config = _prepare_model(load_config(config_path, cwd or Path.cwd(), root, "assess"))
         active = _model_client(config, client)
-        assert_real_dir(root, DIRNAME)
-        report_path = findings_file(root, findings)
+        assert_real_dir(root, DIRNAME, output_dir=output_dir, cwd=cwd)
+        report_path = findings_file(root, findings, output_dir=output_dir, cwd=cwd)
         report = load_report(report_path)
         ctx = StageContext(config, active)
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -123,10 +125,10 @@ def run_remediate(
         if selected == "fix":
             cases = apply_fixes(root, cases)
         for case in cases:
-            save_case(root, case)
+            save_case(root, case, output_dir=output_dir, cwd=cwd)
         model_calls = ctx.model_calls
         if cases:
-            case_dir = str(root / DIRNAME)
+            case_dir = str(remediation_dir_for(root, output_dir=output_dir, cwd=cwd))
         proposed = sum(case.status == "proposed" for case in cases)
         refused = sum(case.status == "refused" for case in cases)
         applied = sum(case.status == "applied" for case in cases)
@@ -151,9 +153,18 @@ def run_remediate(
         cases = []
         logger.exception("remediate failed")
     try:
+        resolved_manifest = (
+            manifest_dir
+            if manifest_dir is not None
+            else (
+                manifest_dir_for(repo, None, output_dir=output_dir, cwd=cwd)
+                if repo.expanduser().is_dir()
+                else (cwd or Path.cwd())
+            )
+        )
         manifest_path = str(
             write_manifest(
-                manifest_dir or cwd or Path.cwd(),
+                resolved_manifest,
                 {
                     "command": "remediate",
                     "argv": argv or [],
@@ -359,7 +370,7 @@ def _accepted(repo: Path) -> set[str]:
 def _repo_text(repo: Path) -> str:
     chunks: list[str] = []
     total = 0
-    skip = {".git", "security-scan", "security-remediation", ".venv", "venv", "node_modules"}
+    skip = {".git", "security-scan", "security-remediation", "scans", ".venv", "venv", "node_modules"}
     for path in repo.rglob("*"):
         if not path.is_file() or any(part in skip for part in path.parts):
             continue

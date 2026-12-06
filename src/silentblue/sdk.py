@@ -13,7 +13,7 @@ from silentblue.deploy import run_deploy
 from silentblue.ingest import run_ingest
 from silentblue.models import BatchResult, DeployResult, IngestResult, RemediateResult, ScanResult, ValidateResult
 from silentblue.remediate import run_remediate
-from silentblue.runner import estimate_repo, run_scan
+from silentblue.runner import clean_repo, estimate_repo, run_scan
 from silentblue.validate import run_validate
 
 
@@ -30,19 +30,23 @@ def scan(
     profile: str | None = None,
     config: str | Path | None = None,
     state_dir: str | Path | None = None,
+    output_dir: str | Path | None = None,
     manifest_dir: str | Path | None = None,
     resume: bool = False,
+    fresh: bool = False,
     osv: bool | None = None,
 ) -> ScanResult:
-    """Scan one repository and write the report."""
+    """Scan one repository and write the report into the external workspace."""
 
     return run_scan(
         repo=Path(repo),
         stop_after=stop_after,
         config_path=_path(config),
         state_dir=_path(state_dir),
+        output_dir=_path(output_dir),
         manifest_dir=_path(manifest_dir),
         resume=resume,
+        fresh=fresh,
         profile=profile,
         osv=osv,
     )
@@ -59,21 +63,47 @@ def estimate(
     return estimate_repo(repo=Path(repo), config_path=_path(config), profile=profile)
 
 
+def clean(
+    repo: str | Path,
+    *,
+    state_dir: str | Path | None = None,
+    output_dir: str | Path | None = None,
+    config: str | Path | None = None,
+    include_all: bool = False,
+) -> tuple[int, str]:
+    """Remove generated reports, remediation cases, and cached checkpoints for one repository."""
+
+    return clean_repo(
+        repo=Path(repo),
+        state_dir=_path(state_dir),
+        output_dir=_path(output_dir),
+        config_path=_path(config),
+        include_all=include_all,
+    )
+
+
 def ingest(
     repo: str | Path,
     sarif: str | Path,
     *,
+    output_dir: str | Path | None = None,
     manifest_dir: str | Path | None = None,
 ) -> IngestResult:
     """Import a SARIF 2.1.0 file. This call makes no model calls."""
 
-    return run_ingest(repo=Path(repo), sarif=Path(sarif), manifest_dir=_path(manifest_dir))
+    return run_ingest(
+        repo=Path(repo),
+        sarif=Path(sarif),
+        output_dir=_path(output_dir),
+        manifest_dir=_path(manifest_dir),
+    )
 
 
 def batch(
     repo_list: str | Path,
     *,
     state_dir: str | Path | None = None,
+    output_dir: str | Path | None = None,
     manifest_dir: str | Path | None = None,
 ) -> BatchResult:
     """Scan each repository in a list with the detect profile."""
@@ -81,6 +111,7 @@ def batch(
     return run_batch(
         repo_list=Path(repo_list),
         state_dir=_path(state_dir),
+        output_dir=_path(output_dir),
         manifest_dir=_path(manifest_dir),
     )
 
@@ -92,6 +123,7 @@ def deploy(
     snapshot: str | Path | None = None,
     deploy_dir: str | Path | None = None,
     findings: str | Path | None = None,
+    output_dir: str | Path | None = None,
     manifest_dir: str | Path | None = None,
 ) -> DeployResult:
     """Review deployment files and one named URL. This call makes no model calls."""
@@ -102,6 +134,7 @@ def deploy(
         snapshot=_path(snapshot),
         deploy_dir=_path(deploy_dir),
         findings=_path(findings),
+        output_dir=_path(output_dir),
         manifest_dir=_path(manifest_dir),
     )
 
@@ -113,6 +146,7 @@ def remediate(
     fix: bool = False,
     findings: str | Path | None = None,
     config: str | Path | None = None,
+    output_dir: str | Path | None = None,
     manifest_dir: str | Path | None = None,
 ) -> RemediateResult:
     """Write one remediation case per confirmed gap."""
@@ -123,6 +157,7 @@ def remediate(
         fix=fix,
         findings=_path(findings),
         config_path=_path(config),
+        output_dir=_path(output_dir),
         manifest_dir=_path(manifest_dir),
     )
 
@@ -132,6 +167,7 @@ def validate(
     *,
     case_id: str | None = None,
     config: str | Path | None = None,
+    output_dir: str | Path | None = None,
     manifest_dir: str | Path | None = None,
 ) -> ValidateResult:
     """Record a host verdict for each remediation case."""
@@ -140,5 +176,6 @@ def validate(
         repo=Path(repo),
         case_id=case_id,
         config_path=_path(config),
+        output_dir=_path(output_dir),
         manifest_dir=_path(manifest_dir),
     )

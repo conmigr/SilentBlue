@@ -44,8 +44,8 @@ def test_round_trip_keeps_case_ids_and_leaves_source(workspace):
     )
     assert scanned.exit_code == 1
     assert "release gate:" in scanned.message
-    original = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
-    sarif_path = next((workspace["repo"] / "security-scan").glob("*_report.sarif"))
+    original = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    sarif_path = next((workspace["out"] / "security-scan").glob("*_report.sarif"))
     result = run_ingest(
         repo=workspace["repo"],
         sarif=sarif_path,
@@ -54,7 +54,7 @@ def test_round_trip_keeps_case_ids_and_leaves_source(workspace):
     assert result.exit_code == 0
     assert result.model_calls == 0
     assert source.read_bytes() == before
-    imported = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    imported = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert [item["case_id"] for item in imported["findings"]] == [item["case_id"] for item in original["findings"]]
     assert imported["findings"][0]["origin"] == "imported"
     assert imported["findings"][0]["verdict"] == "imported"
@@ -86,7 +86,7 @@ def test_paths_outside_the_repository_are_not_opened(workspace):
     assert result.exit_code == 0
     assert result.finding_count == 1
     assert result.dropped_count == 2
-    report_text = (workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
+    report_text = (workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
     assert "outside-secret-value" not in report_text
     report = json.loads(report_text)
     assert report["findings"][0]["file"] == "app.py"
@@ -107,7 +107,7 @@ def test_junction_target_is_not_opened(workspace):
     )
     result = run_ingest(repo=workspace["repo"], sarif=sarif_path, manifest_dir=workspace["manifests"])
     assert result.exit_code == 0
-    report_text = (workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
+    report_text = (workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
     assert "outside-secret-value" not in report_text
     report = json.loads(report_text)
     assert [item["file"] for item in report["findings"]] == ["app.py"]
@@ -120,7 +120,7 @@ def test_invalid_sarif_writes_no_report(workspace):
     sarif_path.write_text("not json", encoding="utf-8")
     result = run_ingest(repo=workspace["repo"], sarif=sarif_path, manifest_dir=workspace["manifests"])
     assert result.exit_code == 2
-    assert not (workspace["repo"] / "security-scan").exists()
+    assert not (workspace["out"] / "security-scan").exists()
 
 
 def test_imported_findings_are_not_remediated(workspace):
@@ -141,7 +141,7 @@ def test_imported_findings_are_not_remediated(workspace):
     )
     assert result.exit_code == 0
     assert result.case_count == 0
-    assert not (workspace["repo"] / "security-remediation").exists()
+    assert not (workspace["out"] / "security-remediation").exists()
 
 
 def test_sarif_directory_is_refused(workspace):

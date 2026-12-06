@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 
 _GENERIC = re.compile(
-    r"(?i)^(?:control gap|cited control gap|observation|source review|missing control|a control gap)\.?$"
+    r"(?i)^(?:control gap|cited control gap|observation|source review|boundary review|"
+    r"missed controls|missing control|a control gap|security issue|vulnerability)\.?$"
 )
 _LIMIT = 80
 
@@ -13,8 +14,14 @@ _LIMIT = 80
 def specific_title(title: str, *, rule_id: str, file: str, description: str) -> str:
     """One line that names the defect. A generic or list-length title is replaced."""
 
-    body = " ".join(title.split())
-    if body and not _GENERIC.match(body) and len(body) <= _LIMIT and body.count(",") < 3:
+    body = " ".join(title.split()).strip(" .")
+    if (
+        body
+        and not _GENERIC.match(body)
+        and len(body) <= _LIMIT
+        and body.count(",") < 3
+        and " is named by " not in body.lower()
+    ):
         return body
     sentence = _first(description)
     if (
@@ -25,7 +32,8 @@ def specific_title(title: str, *, rule_id: str, file: str, description: str) -> 
     ):
         return _clip(sentence)
     name = file.replace("\\", "/").rsplit("/", 1)[-1] or file
-    label = " ".join(part for part in rule_id.replace("_", " ").split("-") if part)
+    cleaned_rule = re.sub(r"^assessment-", "", rule_id)
+    label = " ".join(part for part in cleaned_rule.replace("_", " ").split("-") if part)
     text = f"{label} in {name}" if name else label or "Finding"
     return _clip(text[:1].upper() + text[1:])
 

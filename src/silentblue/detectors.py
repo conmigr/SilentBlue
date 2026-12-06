@@ -16,6 +16,7 @@ from silentblue.coverage import mention_patterns as coverage_mentions
 from silentblue.evidence import fixture_secret, is_document, literal_masks, live_secret, quote_only, sql_clusters
 from silentblue.languages import language_findings
 from silentblue.languages import mention_patterns as language_mentions
+from silentblue.manifests import active_requirement_files, is_inactive_manifest, is_requirement_candidate
 from silentblue.models import DroppedFinding, Finding, ScopedFile, ScopeResult
 from silentblue.supply import offline_findings
 from silentblue.paths import is_within
@@ -150,8 +151,19 @@ def detect(repo: Path, scope: ScopeResult) -> tuple[list[Finding], list[DroppedF
     root = repo.resolve()
     findings: list[Finding] = []
     dropped: list[DroppedFinding] = []
+    active_reqs = active_requirement_files(root, scope)
     canonical, copies = _canonical_files(root, scope)
     for item in canonical:
+        if is_requirement_candidate(item.path) and is_inactive_manifest(item.path, active_reqs):
+            dropped.append(
+                DroppedFinding(
+                    rule_id="manifest",
+                    file=item.path,
+                    line=1,
+                    reason="inactive_manifest",
+                )
+            )
+            continue
         path = root / item.path
         if not is_within(root, path):
             dropped.append(

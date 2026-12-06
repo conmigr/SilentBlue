@@ -75,7 +75,7 @@ def test_a_constant_caller_is_not_a_network_score(workspace):
     )
     assert result.exit_code == 0
     report = __import__("json").loads(
-        (workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
+        (workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8")
     )
     product = next(item for item in report["findings"] if item["file"] == "app.py")
     assert product["verdict"] == "latent"

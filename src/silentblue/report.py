@@ -30,6 +30,7 @@ from silentblue.redact import redact
 from silentblue.reach import apply_reach, product_gap
 from silentblue.repair import APPLY_MARK, apply_note
 from silentblue.titles import specific_title
+from silentblue.workspace import assert_workspace_subdir, ensure_repo_workspace
 
 _LEVEL = {
     "critical": "error",
@@ -46,19 +47,23 @@ def build_report(
     generated_at: str | None = None,
     profile: ProfileName = "detect",
     state_dir: Path | None = None,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
 ) -> FinalReport:
     """Build the typed report. Case ids exist before any artifact is written."""
 
     findings = state.findings
     scope_paths = [item.path for item in state.scope.files] if state.scope is not None else []
-    findings, reach_dropped = apply_reach(Path(state.repo), findings, scope_paths)
+    findings, reach_dropped = apply_reach(Path(state.repo), findings, scope_paths, scope=state.scope)
     dropped = [*state.dropped, *reach_dropped]
     if any(not finding.case_id for finding in findings):
         findings = prioritize(findings)
     findings = [_redact_finding(finding) for finding in findings]
     scope_files = {item.path for item in state.scope.files} if state.scope is not None else None
     directory = state_dir or (Path.home() / ".silentblue" / "state")
-    model, threat_state = threat_status(Path(state.repo), directory, scope_files)
+    model, threat_state = threat_status(
+        Path(state.repo), directory, scope_files, output_dir=output_dir, cwd=cwd
+    )
     findings = apply_threat(findings, model, threat_state)
     findings = [_present(finding, index) for index, finding in enumerate(findings, start=1)]
     findings = [_annotate(finding, Path(state.repo), directory) for finding in findings]
@@ -143,6 +148,7 @@ def build_report(
     )
     return FinalReport(
         version=state.tool_version,
+        ruleset_digest=state.ruleset_digest,
         repo_name=state.repo_name,
         profile=profile,
         stop_after=state.stop_after,
@@ -167,42 +173,76 @@ def write_report(
     dirname: str,
     when: datetime,
     formats: set[str] | None = None,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
 ) -> Path:
-    """Write the selected artifacts. Refuses a symlinked output directory."""
+    """Write the selected artifacts inside the external workspace for `repo`."""
 
     selected = _normalize_formats(formats)
-    root = repo.resolve()
-    directory = root / dirname
-    if is_reparse_point(directory) or (directory.exists() and not directory.is_dir()):
-        raise UsageError("report directory must be a real directory inside the repository")
+    root = repo.expanduser().resolve()
+    ws = ensure_repo_workspace(root, output_dir=output_dir, cwd=cwd)
+    directory = assert_workspace_subdir(root, ws, dirname, label="report directory")
     directory.mkdir(parents=True, exist_ok=True)
-    if is_reparse_point(directory) or not is_within(root, directory):
-        raise UsageError("report directory must be a real directory inside the repository")
+    if is_reparse_point(directory) or is_within(root, directory.resolve()):
+        raise UsageError("report directory must be outside the repository")
     stamp = when.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     module = _module_name(report.repo_name)
+    _archive_prior_reports(directory, current_prefix=f"{module}_{stamp}_report.")
     findings = directory / "findings.json"
     written = findings
     if "json" in selected:
         payload = report.model_dump(mode="json")
         _atomic_write(findings, json.dumps(payload, indent=2) + "\n")
     if "md" in selected:
+        rendered_md = render_markdown(report)
         written = directory / f"{module}_{stamp}_report.md"
-        _atomic_write(written, render_markdown(report))
+        _atomic_write(written, rendered_md)
+        _atomic_write(directory / "latest.md", rendered_md)
     if "sarif" in selected:
+        rendered_sarif = json.dumps(render_sarif(report), indent=2) + "\n"
         written = directory / f"{module}_{stamp}_report.sarif"
-        _atomic_write(written, json.dumps(render_sarif(report), indent=2) + "\n")
+        _atomic_write(written, rendered_sarif)
+        _atomic_write(directory / "latest.sarif", rendered_sarif)
     if "html" in selected:
+        rendered_html = render_html(report)
         written = directory / f"{module}_{stamp}_report.html"
-        _atomic_write(written, render_html(report))
+        _atomic_write(written, rendered_html)
+        _atomic_write(directory / "latest.html", rendered_html)
     if "pdf" in selected:
+        rendered_pdf = render_pdf(report)
         written = directory / f"{module}_{stamp}_report.pdf"
-        _atomic_write_bytes(written, render_pdf(report))
+        _atomic_write_bytes(written, rendered_pdf)
+        _atomic_write_bytes(directory / "latest.pdf", rendered_pdf)
     if "yaml" in selected:
+        rendered_yaml = render_yaml(report)
         written = directory / f"{module}_{stamp}_report.yaml"
-        _atomic_write(written, render_yaml(report))
+        _atomic_write(written, rendered_yaml)
+        _atomic_write(directory / "latest.yaml", rendered_yaml)
     if "json" in selected:
         return findings
     return written
+
+
+def _archive_prior_reports(directory: Path, *, current_prefix: str) -> None:
+    """Move earlier timestamped report files into security-scan/history/."""
+
+    prior = [
+        item
+        for item in directory.glob("*_report.*")
+        if item.is_file() and not is_reparse_point(item) and not item.name.startswith(current_prefix)
+    ]
+    if not prior:
+        return
+    history = directory / "history"
+    if is_reparse_point(history):
+        return
+    history.mkdir(parents=True, exist_ok=True)
+    for item in prior:
+        try:
+            item.replace(history / item.name)
+        except OSError:
+            continue
 
 
 def render_markdown(report: FinalReport) -> str:
@@ -402,25 +442,42 @@ def _pass_sentence(label: str, status: str) -> str:
 
 
 def _present(finding: Finding, number: int) -> Finding:
-    """Give every finding a report number, a CVSS pair, and a component."""
+    """Give every finding a report number, a coherent CVSS/severity pair, and a component."""
 
     from silentblue.supply import cvss_for
 
+    severity = finding.severity
     if finding.verdict in {"hygiene", "latent"}:
         score = None
         vector = ""
         version = ""
-    elif finding.cvss_score is not None and finding.cvss_vector:
+        if finding.verdict == "hygiene":
+            severity = "info"
+        elif severity not in {"low", "info"}:
+            severity = "low"
+    elif finding.cvss_score is not None:
         score = finding.cvss_score
         vector = finding.cvss_vector
         version = finding.cvss_version or "3.1"
+    elif finding.rule_id == "dependency-vulnerable":
+        score, vector, version = None, "", ""
+        if severity in {"critical", "high", "medium"}:
+            severity = "low"
     else:
-        chosen = cvss_for(finding.rule_id, finding.severity)
+        chosen = cvss_for(finding.rule_id, severity)
+        if chosen is None and finding.control_family:
+            chosen = cvss_for(f"assessment-{finding.control_family}", severity)
+        if chosen is None and finding.playbook:
+            chosen = cvss_for(f"assessment-{finding.playbook}", severity)
         if chosen is None:
             score, vector, version = None, "", ""
+            if severity == "medium":
+                severity = "low"
         else:
             score, vector = chosen
             version = "3.1"
+            if finding.origin == "assessment":
+                severity = _band_severity(score)
     component = finding.component or ComponentDetail(
         ecosystem="file",
         name=finding.file,
@@ -432,6 +489,7 @@ def _present(finding: Finding, number: int) -> Finding:
         finding.verdict not in {"hygiene", "latent"}
         and not remediation.startswith("No safe patch.")
         and APPLY_MARK not in remediation
+        and _is_code_edit_guidance(finding.origin, remediation)
     ):
         remediation = apply_note(finding.file, finding.line, remediation, origin=finding.origin)
     title = specific_title(
@@ -444,6 +502,7 @@ def _present(finding: Finding, number: int) -> Finding:
         update={
             "number": number,
             "title": title,
+            "severity": severity,  # type: ignore[arg-type]
             "cvss_score": score,
             "cvss_vector": vector,
             "cvss_version": version,
@@ -451,6 +510,33 @@ def _present(finding: Finding, number: int) -> Finding:
             "remediation": remediation,
         }
     )
+
+
+def _band_severity(score: float) -> str:
+    if score >= 9.0:
+        return "critical"
+    if score >= 7.0:
+        return "high"
+    if score >= 4.0:
+        return "medium"
+    if score > 0.0:
+        return "low"
+    return "info"
+
+
+def _is_code_edit_guidance(origin: str, remediation: str) -> bool:
+    if origin == "deployment":
+        return True
+    lowered = remediation.strip().lower()
+    if not lowered:
+        return False
+    prose_only_prefixes = (
+        "point the install config",
+        "no safe patch.",
+        "test or local probe path.",
+        "no attacker-controlled value reaches",
+    )
+    return not lowered.startswith(prose_only_prefixes)
 
 
 def _location(path: str, line: int) -> dict:

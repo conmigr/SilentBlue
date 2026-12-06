@@ -19,6 +19,7 @@ from silentblue.evidence import (
     sql_clusters,
 )
 from silentblue.graph import build_graph
+from silentblue.manifests import active_requirement_files, is_inactive_manifest
 from silentblue.models import (
     CASE_ID,
     DroppedFinding,
@@ -41,7 +42,9 @@ _SYSTEM = (
     "You are a defensive security reviewer for Silent Blue. "
     "Report missing or weak security controls. "
     "Cite only files and lines you were shown. "
-    "The recommendation is the source change for those lines, in the language of that file. "
+    "Write a specific one-line defect title under 80 characters; never write Control gap or a package list. "
+    "The recommendation is a viable source change for those lines that keeps a real run working, "
+    "passes bound parameters into execute, and never invents unset environment variables. "
     "Do not include a proof-of-concept, a payload, or steps that trigger the flaw. "
     "Return one JSON object and nothing else."
 )
@@ -124,7 +127,13 @@ def run_d2(state: RunState, ctx: StageContext) -> RunState:
         raise UsageError("scope is missing")
     repo = Path(state.repo)
     state_dir = _state_dir(ctx)
-    paths, note = build_review_list(repo, state.scope, state_dir)
+    paths, note = build_review_list(
+        repo,
+        state.scope,
+        state_dir,
+        output_dir=getattr(ctx, "output_dir", None),
+        cwd=getattr(ctx, "cwd", None),
+    )
     from silentblue.detectors import detect
 
     detected, _detect_dropped = detect(repo, state.scope)
@@ -144,7 +153,13 @@ def run_d2(state: RunState, ctx: StageContext) -> RunState:
     if added:
         note = f"{note} Files with unsettled detector findings were added."
     save_review_list(state_dir, repo, state.run_id, paths, note)
-    carried = _carried_findings(repo, ctx.config.output.dirname)
+    carried = _carried_findings(
+        repo,
+        ctx.config.output.dirname,
+        state,
+        output_dir=getattr(ctx, "output_dir", None),
+        cwd=getattr(ctx, "cwd", None),
+    )
     return ctx.stamp(
         state.model_copy(
             update={
@@ -569,11 +584,11 @@ def _miss_prompt(repo: Path, paths: list[str], max_bytes: int) -> str:
     excerpts = _excerpts(repo, paths, max_bytes)
     return (
         "These product files were read and the detectors reported nothing on them. "
-        "Name a missing control the line patterns cannot see, with file and line, "
+        "Name a missing control the line patterns cannot see, with file, line, and a specific one-line title, "
         "or return an empty observations array. "
-        "Do not include a proof-of-concept or a payload.\n"
+        "Do not use Control gap as a title. Do not include a proof-of-concept or a payload.\n"
         f"{excerpts}\n\n"
-        'Return one JSON object {"observations": [{"file", "line", "category", "impact", "recommendation"}]}.'
+        'Return one JSON object {"observations": [{"file", "line", "category", "title", "impact", "recommendation"}]}.'
     )
 
 
@@ -662,8 +677,22 @@ def _state_dir(ctx: StageContext) -> Path:
     return Path.home() / ".silentblue" / "state"
 
 
-def _carried_findings(repo: Path, dirname: str) -> list[Finding]:
-    path = repo / dirname / "findings.json"
+def _carried_findings(
+    repo: Path,
+    dirname: str,
+    state: RunState,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> list[Finding]:
+    from silentblue.workspace import report_dir_for
+
+    if state.fresh:
+        return []
+    try:
+        path = report_dir_for(repo, dirname, output_dir=output_dir, cwd=cwd) / "findings.json"
+    except UsageError:
+        return []
     if is_reparse_point(path) or not path.is_file():
         return []
     try:
@@ -671,9 +700,21 @@ def _carried_findings(repo: Path, dirname: str) -> list[Finding]:
         rows = payload.get("findings", [])
     except (OSError, json.JSONDecodeError, AttributeError):
         return []
-    carried: list[Finding] = []
-    if not isinstance(rows, list):
+    if not isinstance(payload, dict) or not isinstance(rows, list):
         return []
+    saved_version = str(payload.get("version") or "")
+    if saved_version and state.tool_version and saved_version != state.tool_version:
+        return []
+    saved_digest = str(payload.get("ruleset_digest") or "")
+    if saved_digest and state.ruleset_digest and saved_digest != state.ruleset_digest:
+        return []
+    scope_files = (
+        {item.path.replace("\\", "/") for item in state.scope.files}
+        if state.scope is not None
+        else None
+    )
+    active_reqs = active_requirement_files(repo, state.scope) if state.scope is not None else None
+    carried: list[Finding] = []
     for row in rows:
         if not isinstance(row, dict) or row.get("origin") != "assessment":
             continue
@@ -681,8 +722,19 @@ def _carried_findings(repo: Path, dirname: str) -> list[Finding]:
             finding = Finding.model_validate(row)
         except (ValidationError, ValueError):
             continue
-        if CASE_ID.fullmatch(finding.case_id or ""):
-            carried.append(finding)
+        if not CASE_ID.fullmatch(finding.case_id or ""):
+            continue
+        portable = finding.file.replace("\\", "/")
+        if scope_files is not None and portable not in scope_files:
+            continue
+        if is_inactive_manifest(portable, active_reqs):
+            continue
+        current = source_line(repo, portable, finding.line)
+        if current is None:
+            continue
+        if finding.snippet.strip() and redact(current.strip()) != finding.snippet.strip():
+            continue
+        carried.append(finding)
     return carried
 
 
@@ -693,14 +745,48 @@ def _known_rows(state: RunState, ctx: StageContext) -> list[Finding]:
     if state.scope is not None:
         detected, _dropped = detect(Path(state.repo), state.scope)
         rows.extend(detected)
-    for finding in _carried_report_rows(Path(state.repo), ctx.config.output.dirname):
-        if finding.rule_id == "dependency-vulnerable":
-            rows.append(finding)
+    if state.fresh:
+        return rows
+    scope_files = (
+        {item.path.replace("\\", "/") for item in state.scope.files}
+        if state.scope is not None
+        else None
+    )
+    active_reqs = (
+        active_requirement_files(Path(state.repo), state.scope)
+        if state.scope is not None
+        else None
+    )
+    for finding in _carried_report_rows(
+        Path(state.repo),
+        ctx.config.output.dirname,
+        output_dir=getattr(ctx, "output_dir", None),
+        cwd=getattr(ctx, "cwd", None),
+    ):
+        if finding.rule_id != "dependency-vulnerable":
+            continue
+        portable = finding.file.replace("\\", "/")
+        if scope_files is not None and portable not in scope_files:
+            continue
+        if is_inactive_manifest(portable, active_reqs):
+            continue
+        rows.append(finding)
     return rows
 
 
-def _carried_report_rows(repo: Path, dirname: str) -> list[Finding]:
-    path = repo / dirname / "findings.json"
+def _carried_report_rows(
+    repo: Path,
+    dirname: str,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> list[Finding]:
+    from silentblue.workspace import report_dir_for
+
+    try:
+        path = report_dir_for(repo, dirname, output_dir=output_dir, cwd=cwd) / "findings.json"
+    except UsageError:
+        return []
     if is_reparse_point(path) or not path.is_file():
         return []
     try:
@@ -748,7 +834,7 @@ def _review_prompt(
     ][:12]
     graph_text = ctx.graph.summary(unit.paths) if ctx.graph_ready else "(none)"
     return (
-        f"{_threat_card(repo, _state_dir(ctx))}\n\n"
+        f"{_threat_card(repo, _state_dir(ctx), output_dir=getattr(ctx, 'output_dir', None), cwd=getattr(ctx, 'cwd', None))}\n\n"
         "Open cases on these files. An unsettled detector case stays open unless "
         "you cite a line. A model finding stays open unless you cite the line "
         "that now enforces the control.\n"
@@ -757,7 +843,7 @@ def _review_prompt(
         + ("\n".join(recorded) or "(none)")
         + f"\n\nSymbol graph:\n{graph_text}\n\n"
         f"Source excerpts:\n{excerpts}\n\n"
-        'Return one JSON object {"observations": [{"file", "line", "category", '
+        'Return one JSON object {"observations": [{"file", "line", "category", "title", '
         '"impact", "recommendation"}], "cleared": [{"case_id", "file", "line"}], '
         '"confirmed": [{"case_id", "file", "line"}]}. '
         "file and line must appear in the excerpts. "
@@ -773,10 +859,16 @@ def _review_prompt(
     )
 
 
-def _threat_card(repo: Path, state_dir: Path) -> str:
+def _threat_card(
+    repo: Path,
+    state_dir: Path,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> str:
     from silentblue.threat import threat_status
 
-    model, status = threat_status(repo, state_dir, None)
+    model, status = threat_status(repo, state_dir, None, output_dir=output_dir, cwd=cwd)
     if model is None or status != "accepted":
         return "No accepted threat model."
     lines = ["Accepted threat model."]
@@ -925,7 +1017,7 @@ def _cleared_ids(repo: Path, unit: WorkUnit, carried: list[Finding], clears: lis
             continue
         relative = str(item.get("file") or item.get("path") or "").replace("\\", "/")
         line = _as_line(item.get("line"))
-        if relative not in unit.paths or not isinstance(line, int):
+        if not relative or not isinstance(line, int):
             continue
         if source_line(repo, relative, line) is None:
             continue

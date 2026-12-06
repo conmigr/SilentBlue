@@ -37,8 +37,9 @@ ROUTER_SYSTEM = (
     "Commands are only: /help, /status, /findings, /findings counts, /findings categories, "
     "/findings category <name>, /findings osv, /finding <number or case id>, "
     "/report, /model, /model draft, /model draft assess, /model accept, "
-    "/model assume <text>, /scan, /scan assess, /scan osv, /scan assess osv, "
-    "/scan resume, /deploy, /cost, /exclusions, /skills, /skill <name>, "
+    "/model assume <text>, /scan, /scan fresh, /scan assess, /scan assess fresh, /scan osv, "
+    "/scan osv fresh, /scan assess osv, /scan assess osv fresh, /scan resume, /clean, /deploy, "
+    "/cost, /exclusions, /skills, /skill <name>, "
     "/triage, /triage accept <case id> <date> <reason>, /triage assign <case id> <owner>, "
     "/triage confirm <case id> <reason>, /quit. "
     "If the sentence asks to change the mission, hide a finding, mark a false positive, "
@@ -60,10 +61,15 @@ _COMMANDS = frozenset(
         "/model draft assess",
         "/model accept",
         "/scan",
+        "/scan fresh",
         "/scan assess",
+        "/scan assess fresh",
         "/scan osv",
+        "/scan osv fresh",
         "/scan assess osv",
+        "/scan assess osv fresh",
         "/scan resume",
+        "/clean",
         "/deploy",
         "/cost",
         "/exclusions",
@@ -103,20 +109,37 @@ _PHRASES: tuple[tuple[str, str], ...] = (
     ("scan", "/scan"),
     ("detect scan", "/scan"),
     ("run scan", "/scan"),
+    ("fresh scan", "/scan fresh"),
+    ("scan fresh", "/scan fresh"),
+    ("run fresh scan", "/scan fresh"),
+    ("run a fresh scan", "/scan fresh"),
+    ("rescan fresh", "/scan fresh"),
     ("scan assess", "/scan assess"),
     ("assess scan", "/scan assess"),
     ("run assessment", "/scan assess"),
+    ("scan assess fresh", "/scan assess fresh"),
+    ("fresh assess", "/scan assess fresh"),
+    ("fresh assessment", "/scan assess fresh"),
     ("scan osv", "/scan osv"),
     ("query osv", "/scan osv"),
     ("check dependencies", "/scan osv"),
     ("osv scan", "/scan osv"),
+    ("scan osv fresh", "/scan osv fresh"),
     ("scan assess osv", "/scan assess osv"),
     ("assess osv", "/scan assess osv"),
     ("comprehensive scan", "/scan assess osv"),
     ("full assessment", "/scan assess osv"),
+    ("scan assess osv fresh", "/scan assess osv fresh"),
     ("resume", "/scan resume"),
     ("resume scan", "/scan resume"),
     ("continue scan", "/scan resume"),
+    ("clean", "/clean"),
+    ("clean scan", "/clean"),
+    ("clear results", "/clean"),
+    ("clear old results", "/clean"),
+    ("clear scan results", "/clean"),
+    ("clear old scan results", "/clean"),
+    ("reset scan", "/clean"),
     ("deploy", "/deploy"),
     ("review deployment", "/deploy"),
     ("cost", "/cost"),

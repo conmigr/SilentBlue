@@ -50,7 +50,7 @@ def test_review_units_overlap(workspace, monkeypatch):
     assert client.peak >= 2
     assert len(client.reviews) == 2
     findings = json.loads(
-        next((workspace["repo"] / "security-scan").glob("*findings.json")).read_text(encoding="utf-8")
+        next((workspace["out"] / "security-scan").glob("*findings.json")).read_text(encoding="utf-8")
     )
     assert "Model read 8 of 8 list paths" in findings["summary"]
     assert findings["metrics"]["files_reviewed"] == 8

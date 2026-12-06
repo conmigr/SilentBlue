@@ -51,8 +51,8 @@ def _scan(workspace, **kwargs):
     )
 
 
-def _artifacts(repo: Path):
-    directory = repo / "security-scan"
+def _artifacts(out: Path):
+    directory = out / "security-scan"
     findings = json.loads((directory / "findings.json").read_text(encoding="utf-8"))
     markdown = next(directory.glob("*_report.md")).read_text(encoding="utf-8")
     sarif = json.loads(next(directory.glob("*.sarif")).read_text(encoding="utf-8"))
@@ -66,7 +66,7 @@ def test_empty_scope_exits_2_without_a_report(workspace):
     result = _scan(workspace)
     assert result.exit_code == 2
     assert "empty scope" in result.message
-    assert not (workspace["repo"] / "security-scan").exists()
+    assert not (workspace["out"] / "security-scan").exists()
     manifest = json.loads(Path(result.manifest_path).read_text(encoding="utf-8"))
     assert manifest["exit_code"] == 2
     assert manifest["model_calls"] == 0
@@ -76,7 +76,7 @@ def test_stop_after_d0_writes_an_empty_report(workspace):
     _seed(workspace["repo"])
     result = _scan(workspace, stop_after="d0")
     assert result.exit_code == 0
-    findings, _markdown, sarif = _artifacts(workspace["repo"])
+    findings, _markdown, sarif = _artifacts(workspace["out"])
     assert findings["findings"] == []
     assert findings["metrics"]["files"] == 6
     assert findings["stages"]["d0"] == "completed"
@@ -92,7 +92,7 @@ def test_full_scan_reports_agree_and_redact(workspace):
     assert result.exit_code == 1
     assert "release gate:" in result.message
     assert result.finding_count >= 4
-    findings, markdown, sarif = _artifacts(workspace["repo"])
+    findings, markdown, sarif = _artifacts(workspace["out"])
     assert findings["schema_version"] == "1.1"
     assert findings["tool"] == "silentblue"
     assert findings["profile"] == "detect"
@@ -124,7 +124,7 @@ def test_full_scan_reports_agree_and_redact(workspace):
     assert "**Impact:**" in markdown
     assert "Apply this in " in markdown
     assert "Do not add a proof-of-concept" in markdown
-    assert list((workspace["repo"] / "security-scan").glob("*_report.yaml")) == []
+    assert list((workspace["out"] / "security-scan").glob("*_report.yaml")) == []
     ids = [item["case_id"] for item in reported]
     assert len(ids) == len(set(ids))
     for case_id in ids:
@@ -165,14 +165,14 @@ def test_resume_uses_checkpoints_until_one_is_corrupt(workspace):
     first = _scan(workspace)
     assert first.exit_code == 1
     assert "release gate:" in first.message
-    first_report, _, _ = _artifacts(workspace["repo"])
+    first_report, _, _ = _artifacts(workspace["out"])
     second = _scan(workspace, resume=True)
     assert second.exit_code == 1
     second_manifest = json.loads(Path(second.manifest_path).read_text(encoding="utf-8"))
     assert second_manifest["stages"]["d0"] == "cached"
     assert second_manifest["stages"]["d8"] == "cached"
     assert second_manifest["stages"]["d9"] == "completed"
-    second_report, _, _ = _artifacts(workspace["repo"])
+    second_report, _, _ = _artifacts(workspace["out"])
     assert [item["case_id"] for item in second_report["findings"]] == [
         item["case_id"] for item in first_report["findings"]
     ]
@@ -184,7 +184,7 @@ def test_resume_uses_checkpoints_until_one_is_corrupt(workspace):
     assert third.exit_code == 1
     third_manifest = json.loads(Path(third.manifest_path).read_text(encoding="utf-8"))
     assert third_manifest["stages"]["d0"] == "completed"
-    third_report, _, _ = _artifacts(workspace["repo"])
+    third_report, _, _ = _artifacts(workspace["out"])
     assert [item["case_id"] for item in third_report["findings"]] == [
         item["case_id"] for item in first_report["findings"]
     ]
@@ -229,7 +229,7 @@ def test_cli_estimate_and_scan(workspace):
     assert scanned.exit_code == 1
     assert "release gate:" in scanned.stderr
     assert "findings:" in scanned.stderr
-    assert (workspace["repo"] / "security-scan" / "findings.json").is_file()
+    assert (workspace["out"] / "security-scan" / "findings.json").is_file()
 
     doctor = runner.invoke(
         app,

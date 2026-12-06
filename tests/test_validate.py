@@ -93,7 +93,7 @@ def test_panel_records_fixed_without_changing_source(workspace):
     ]
     patched = '2|    conn.execute("SELECT name FROM users WHERE name = ?", (name,))'
     assert any(patched in prompt for prompt in client.prompts)
-    case = json.loads(next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
+    case = json.loads(next((workspace["out"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
     assert case["validation"]["verdict"] == "fixed"
     assert case["validation"]["detector_cleared"] is True
     assert case["applied"] is False
@@ -123,7 +123,7 @@ def test_host_downgrades_fixed_when_the_detector_still_matches(workspace):
     assert result.exit_code == 0
     assert list(result.verdicts.values()) == ["skipped"]
     assert source.read_bytes() == before
-    case = json.loads(next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
+    case = json.loads(next((workspace["out"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
     assert case["status"] == "refused"
     assert case["refusal"] == "bind_not_passed"
     assert case["validation"]["verdict"] == "skipped"
@@ -144,8 +144,8 @@ def test_refused_case_is_skipped_without_a_model_call(workspace):
         refusal="control_disabled",
         generated_at="2026-01-01T00:00:00Z",
     )
-    directory = workspace["repo"] / "security-remediation"
-    directory.mkdir()
+    directory = workspace["out"] / "security-remediation"
+    directory.mkdir(parents=True, exist_ok=True)
     (directory / f"{case.case_id}.json").write_text(case.model_dump_json(indent=2), encoding="utf-8")
     (workspace["repo"] / "app.py").write_text(SOURCE, encoding="utf-8")
     before = (workspace["repo"] / "app.py").read_bytes()

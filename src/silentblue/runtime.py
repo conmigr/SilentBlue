@@ -35,6 +35,8 @@ class StageContext:
         self.on_progress: Callable[[dict], None] | None = None
         self.on_usage: Callable[[ModelReply | None, str, str, str], None] | None = None
         self.store = None
+        self.output_dir = None
+        self.cwd = None
 
     def should_stop(self) -> bool:
         """True when a new model call or unit must not start."""

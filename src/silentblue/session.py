@@ -36,6 +36,7 @@ from silentblue.scope import collect_scope
 from silentblue.runner import (
     _model_client,
     _prepare_model,
+    clean_repo,
     estimate_repo,
     resolve_state_dir,
     run_scan,
@@ -69,6 +70,7 @@ class Session:
         repo: Path,
         *,
         state_dir: Path | None = None,
+        output_dir: Path | None = None,
         manifest_dir: Path | None = None,
         reader: Reader | None = None,
         writer: Writer | None = None,
@@ -79,6 +81,7 @@ class Session:
         self.human = reader is None and writer is None and _terminal_human() if human is None else human
         self.repo = repo
         self.state_dir = state_dir
+        self.output_dir = output_dir
         self.manifest_dir = manifest_dir
         self._echo_prompt = reader is not None or writer is not None
         self.reader = reader or (self._input if writer is None else input)
@@ -209,7 +212,9 @@ class Session:
         return self._router_client
 
     def _card(self) -> str:
-        _model, status = threat_status(self.repo, self.resolved_state, None)
+        _model, status = threat_status(
+            self.repo, self.resolved_state, None, output_dir=self.output_dir, cwd=Path.cwd()
+        )
         advisories = "off" if self.report is None else self.report.advisories
         findings = 0 if self.report is None else len(self.report.findings)
         return (
@@ -278,28 +283,50 @@ class Session:
             return
         if command in {
             "/scan",
+            "/scan fresh",
             "/scan assess",
+            "/scan assess fresh",
             "/scan osv",
+            "/scan osv fresh",
             "/scan assess osv",
+            "/scan assess osv fresh",
             "/scan resume",
+            "/clean",
             "/model draft assess",
             "/deploy",
         } and self._busy():
             self.writer("A scan is already running. Type /status.")
             return
+        if command == "/clean":
+            self._clean()
+            return
         if command == "/scan":
             self._begin("detect", osv=False)
+            return
+        if command == "/scan fresh":
+            self._begin("detect", osv=False, fresh=True)
             return
         if command == "/scan assess":
             self.pending = "scan-assess"
             self._print_estimate("assess")
             self._ask("Continue? yes/no")
             return
+        if command == "/scan assess fresh":
+            self.pending = "scan-assess-fresh"
+            self._print_estimate("assess")
+            self._ask("Continue? yes/no")
+            return
         if command == "/scan osv":
             self._ask_osv("scan-osv", assess=False)
             return
+        if command == "/scan osv fresh":
+            self._ask_osv("scan-osv-fresh", assess=False)
+            return
         if command == "/scan assess osv":
             self._ask_osv("scan-assess-osv", assess=True)
+            return
+        if command == "/scan assess osv fresh":
+            self._ask_osv("scan-assess-osv-fresh", assess=True)
             return
         if command == "/scan resume":
             self.pending = "scan-resume"
@@ -324,11 +351,20 @@ class Session:
         if pending == "scan-assess":
             self._begin("assess", osv=False)
             return
+        if pending == "scan-assess-fresh":
+            self._begin("assess", osv=False, fresh=True)
+            return
         if pending == "scan-osv":
             self._begin("detect", osv=True)
             return
+        if pending == "scan-osv-fresh":
+            self._begin("detect", osv=True, fresh=True)
+            return
         if pending == "scan-assess-osv":
             self._begin("assess", osv=True)
+            return
+        if pending == "scan-assess-osv-fresh":
+            self._begin("assess", osv=True, fresh=True)
             return
         if pending == "scan-resume":
             self._begin("assess", resume=True)
@@ -351,23 +387,38 @@ class Session:
     def _busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def _begin(self, profile: str, resume: bool = False, osv: bool = False) -> None:
+    def _begin(self, profile: str, resume: bool = False, osv: bool = False, fresh: bool = False) -> None:
         if self._busy():
             self.writer("A scan is already running. Type /status.")
             return
         if self._echo_prompt or (self.human and profile != "assess"):
-            self._scan(profile, resume=resume, osv=osv)
+            self._scan(profile, resume=resume, osv=osv, fresh=fresh)
             return
         if self.human:
             self.writer(working("Model review. Type /status. The prompt is ready."))
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._scan,
-            kwargs={"profile": profile, "resume": resume, "osv": osv},
+            kwargs={"profile": profile, "resume": resume, "osv": osv, "fresh": fresh},
             name="silentblue-scan",
             daemon=True,
         )
         self._thread.start()
+
+    def _clean(self) -> None:
+        try:
+            _code, text = clean_repo(
+                repo=self.repo,
+                state_dir=self.resolved_state,
+                output_dir=self.output_dir,
+                cwd=Path.cwd(),
+            )
+        except SilentBlueError as exc:
+            self._error(exc)
+            return
+        self.report = None
+        self.findings_path = None
+        self.writer(text)
 
     def _quit(self) -> int:
         if self._busy():
@@ -381,7 +432,14 @@ class Session:
         with self._progress_lock:
             return dict(self._progress)
 
-    def _scan(self, profile: str, resume: bool = False, osv: bool = False, retain_advisories: bool = False) -> None:
+    def _scan(
+        self,
+        profile: str,
+        resume: bool = False,
+        osv: bool = False,
+        retain_advisories: bool = False,
+        fresh: bool = False,
+    ) -> None:
         with self._progress_lock:
             self._progress.update(
                 running=True,
@@ -418,10 +476,12 @@ class Session:
             result = run_scan(
                 repo=self.repo,
                 state_dir=self.resolved_state,
+                output_dir=self.output_dir,
                 manifest_dir=self.manifest_dir,
                 cwd=Path.cwd(),
                 profile=profile,
                 resume=resume,
+                fresh=fresh,
                 osv=osv,
                 retain_advisories=retain_advisories,
                 on_usage=lambda reply, provider, model, failure="": self.ledger.add(
@@ -508,6 +568,7 @@ class Session:
                 return
         result = run_deploy(
             repo=self.repo,
+            output_dir=self.output_dir,
             manifest_dir=self.manifest_dir,
             cwd=Path.cwd(),
             authorization=authorization,
@@ -692,22 +753,29 @@ class Session:
         directory = self.findings_path.parent
         self.writer(f"findings  {self.findings_path}")
         labels = (
-            ("*_report.md", "markdown"),
-            ("*_report.html", "html"),
-            ("*_report.pdf", "pdf"),
-            ("*_report.sarif", "sarif"),
-            ("*_report.yaml", "yaml"),
+            ("latest.md", "*_report.md", "markdown"),
+            ("latest.html", "*_report.html", "html"),
+            ("latest.pdf", "*_report.pdf", "pdf"),
+            ("latest.sarif", "*_report.sarif", "sarif"),
+            ("latest.yaml", "*_report.yaml", "yaml"),
         )
-        for pattern, label in labels:
+        for latest_name, pattern, label in labels:
+            latest_file = directory / latest_name
+            if latest_file.is_file():
+                self.writer(f"{label}  {latest_file}")
+                continue
             matches = sorted(directory.glob(pattern))
             if matches:
                 self.writer(f"{label}  {matches[-1]}")
-        if html_path(self.repo).is_file():
-            self.writer(f"threat model  {html_path(self.repo)}")
+        tm_html = html_path(self.repo, output_dir=self.output_dir, cwd=Path.cwd())
+        if tm_html.is_file():
+            self.writer(f"threat model  {tm_html}")
 
     def _status(self) -> None:
         root = self.repo.expanduser().resolve()
-        _model, status = threat_status(root, self.resolved_state, None)
+        _model, status = threat_status(
+            root, self.resolved_state, None, output_dir=self.output_dir, cwd=Path.cwd()
+        )
         gaps = 0 if self.report is None else len(self.report.findings)
         snap = self._snapshot()
         if snap["running"]:
@@ -948,13 +1016,15 @@ class Session:
                 self.writer(f"  {label}  {count}")
 
     def _show_model(self) -> None:
-        model = load_model(self.repo)
+        model = load_model(self.repo, output_dir=self.output_dir, cwd=Path.cwd())
         if model is None:
             self.writer("No threat model has been drafted.")
             return
-        _model, status = threat_status(self.repo, self.resolved_state, None)
+        _model, status = threat_status(
+            self.repo, self.resolved_state, None, output_dir=self.output_dir, cwd=Path.cwd()
+        )
         self.writer(render_text(model, status))
-        self.writer(str(html_path(self.repo)))
+        self.writer(str(html_path(self.repo, output_dir=self.output_dir, cwd=Path.cwd())))
 
     def _draft(self, source: str) -> None:
         self._load_report()
@@ -966,7 +1036,7 @@ class Session:
         if source == "assess":
             model = self._enrich(model)
         try:
-            path = save_model(self.repo, model)
+            path = save_model(self.repo, model, output_dir=self.output_dir, cwd=Path.cwd())
         except SilentBlueError as exc:
             self._error(exc)
             return
@@ -1056,7 +1126,7 @@ class Session:
         self.writer(text)
 
     def _assume(self, text: str) -> None:
-        model = load_model(self.repo)
+        model = load_model(self.repo, output_dir=self.output_dir, cwd=Path.cwd())
         if model is None:
             self.writer("No threat model has been drafted.")
             return
@@ -1066,14 +1136,14 @@ class Session:
             return
         updated = model.model_copy(update={"assumptions": [*model.assumptions, cleaned[:400]]})
         try:
-            save_model(self.repo, updated)
+            save_model(self.repo, updated, output_dir=self.output_dir, cwd=Path.cwd())
         except SilentBlueError as exc:
             self._error(exc)
             return
         self.writer("Assumption added. Accept the draft again if it was already accepted.")
 
     def _accept(self) -> None:
-        model = load_model(self.repo)
+        model = load_model(self.repo, output_dir=self.output_dir, cwd=Path.cwd())
         if model is None:
             self.writer("No threat model has been drafted.")
             return
@@ -1161,6 +1231,7 @@ def run_session(
     repo: Path,
     *,
     state_dir: Path | None = None,
+    output_dir: Path | None = None,
     manifest_dir: Path | None = None,
     reader: Reader | None = None,
     writer: Writer | None = None,
@@ -1173,6 +1244,7 @@ def run_session(
     return Session(
         repo,
         state_dir=state_dir,
+        output_dir=output_dir,
         manifest_dir=manifest_dir,
         reader=reader,
         writer=writer,

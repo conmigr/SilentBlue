@@ -29,10 +29,11 @@ def link_directory(link: Path, target: Path) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_operator_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep a developer env file from supplying a credential during tests."""
+def _isolate_operator_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep a developer env file and real ./scans untouched during tests."""
 
     monkeypatch.setenv("SILENTBLUE_DOTENV", "0")
+    monkeypatch.setenv("SILENTBLUE_OUTPUT_DIR", str(tmp_path / "scans"))
 
 
 @pytest.fixture
@@ -41,4 +42,12 @@ def workspace(tmp_path: Path) -> dict[str, Path]:
     repo.mkdir()
     state = tmp_path / "state"
     manifests = tmp_path / "manifests"
-    return {"root": tmp_path, "repo": repo, "state": state, "manifests": manifests}
+    scans = tmp_path / "scans"
+    return {
+        "root": tmp_path,
+        "repo": repo,
+        "state": state,
+        "manifests": manifests,
+        "scans": scans,
+        "out": scans / "repo",
+    }

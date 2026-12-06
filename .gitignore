@@ -12,5 +12,6 @@ dist/
 build/
 run_manifest_*.json
 .silentblue/
+scans/
 security-scan/
 security-remediation/

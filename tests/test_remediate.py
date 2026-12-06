@@ -166,8 +166,8 @@ def test_report_only_writes_the_case_and_leaves_source(workspace):
     assert scanned.exit_code == 1
     assert "release gate:" in scanned.message
     assert source.read_bytes() == before
-    assert not (workspace["repo"] / "security-remediation").exists()
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    assert not (workspace["out"] / "security-remediation").exists()
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert report["metrics"]["model_calls"] == 0
     finding = report["findings"][0]
     result, client = _remediate(workspace, [SAFE])
@@ -176,7 +176,7 @@ def test_report_only_writes_the_case_and_leaves_source(workspace):
     assert result.applied_count == 0
     assert result.model_calls == 1
     assert source.read_bytes() == before
-    case_path = workspace["repo"] / "security-remediation" / f"{finding['case_id']}.json"
+    case_path = workspace["out"] / "security-remediation" / f"{finding['case_id']}.json"
     case = json.loads(case_path.read_text(encoding="utf-8"))
     assert case["case_id"] == finding["case_id"]
     assert case["playbook"] == "injection"
@@ -211,7 +211,7 @@ def test_a_change_that_would_break_the_run_is_not_recommended(workspace):
     assert result.exit_code == 0
     assert result.refused_count == 1
     case = json.loads(
-        next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8")
+        next((workspace["out"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8")
     )
     assert case["status"] == "refused"
     assert case["refusal"] == "not_viable"
@@ -228,7 +228,7 @@ def test_fix_mode_applies_an_accepted_patch(workspace):
     updated = source.read_text(encoding="utf-8")
     assert "name = ?" in updated
     assert '"SELECT " + name' not in updated
-    case = json.loads(next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
+    case = json.loads(next((workspace["out"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
     assert case["status"] == "applied"
     assert case["applied"] is True
     assert case["mode"] == "fix"
@@ -250,7 +250,7 @@ def test_fix_mode_records_a_refusal_and_leaves_source(workspace):
     assert result.refused_count == 1
     assert result.applied_count == 0
     assert source.read_bytes() == before
-    case = json.loads(next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
+    case = json.loads(next((workspace["out"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
     assert case["status"] == "refused"
     assert case["refusal"] == "control_disabled"
     assert "verify=False" in case["replacement"]
@@ -261,7 +261,7 @@ def test_fix_mode_records_a_refusal_and_leaves_source(workspace):
     )
     assert again.exit_code == 1
     assert "release gate:" in again.message
-    report = json.loads((workspace["repo"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
+    report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
     assert all(not item["file"].startswith("security-remediation") for item in report["findings"])
 
 
@@ -278,7 +278,7 @@ def test_a_patch_for_another_file_is_refused(workspace):
     result, _client = _remediate(workspace, [other], mode="fix")
     assert result.exit_code == 0
     assert result.applied_count == 0
-    case = json.loads(next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
+    case = json.loads(next((workspace["out"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
     assert case["refusal"] == "outside_path"
     assert (workspace["repo"] / "app.py").read_bytes() == before
     assert not (workspace["repo"] / "other.py").exists()
@@ -291,7 +291,7 @@ def test_unparseable_reply_degrades_and_leaves_source(workspace):
     assert result.exit_code == 1
     assert "degraded" in result.message
     assert result.model_calls == 2
-    case = json.loads(next((workspace["repo"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
+    case = json.loads(next((workspace["out"] / "security-remediation").glob("sb1_*.json")).read_text(encoding="utf-8"))
     assert case["status"] == "refused"
     assert case["refusal"] == "unparseable"
     assert (workspace["repo"] / "app.py").read_bytes() == before
@@ -318,7 +318,7 @@ def test_inconclusive_gap_is_not_a_case(workspace, monkeypatch):
     assert result.exit_code == 0
     assert result.case_count == 0
     assert result.message == "no confirmed gaps"
-    assert not (workspace["repo"] / "security-remediation").exists()
+    assert not (workspace["out"] / "security-remediation").exists()
 
 
 def test_missing_key_writes_nothing(workspace, monkeypatch):
@@ -327,13 +327,15 @@ def test_missing_key_writes_nothing(workspace, monkeypatch):
     result = run_remediate(repo=workspace["repo"], manifest_dir=workspace["manifests"])
     assert result.exit_code == 2
     assert "SILENTBLUE_API_KEY" in result.message
-    assert not (workspace["repo"] / "security-remediation").exists()
+    assert not (workspace["out"] / "security-remediation").exists()
 
 
 def test_remediation_junction_is_refused(workspace):
+    _scan(workspace)
     outside = workspace["root"] / "escaped"
     outside.mkdir()
-    link_directory(workspace["repo"] / "security-remediation", outside)
+    workspace["out"].mkdir(parents=True, exist_ok=True)
+    link_directory(workspace["out"] / "security-remediation", outside)
     result, _client = _remediate(workspace, [SAFE])
     assert result.exit_code == 2
     assert "remediation directory" in result.message
@@ -349,4 +351,4 @@ def test_cli_remediate_requires_a_key(workspace, monkeypatch):
     )
     assert invoked.exit_code == 2
     assert "SILENTBLUE_API_KEY" in invoked.stderr
-    assert not (workspace["repo"] / "security-remediation").exists()
+    assert not (workspace["out"] / "security-remediation").exists()

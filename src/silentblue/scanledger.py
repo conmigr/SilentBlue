@@ -124,8 +124,12 @@ def _model_state(path: str, listed: set[str], read: set[str], skips: dict[str, s
 
 
 def _supply(path: str, name: str) -> bool:
+    from silentblue.manifests import is_inactive_manifest, is_requirement_candidate
+
     portable = path.replace("\\", "/")
-    if name.startswith("requirements") or name in _SUPPLY_NAMES:
+    if is_inactive_manifest(portable):
+        return False
+    if is_requirement_candidate(portable) or name in _SUPPLY_NAMES:
         return True
     return "/.github/workflows/" in f"/{portable}"
 

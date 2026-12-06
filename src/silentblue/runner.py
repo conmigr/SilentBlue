@@ -10,12 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from silentblue import __version__
-from silentblue.checkpoints import CheckpointStore
+from silentblue.checkpoints import CheckpointStore, prune_repo_runs
 from silentblue.config import load_config
 from silentblue.cost import actual_cost, estimate_spend, format_usd
 from silentblue.envfile import load_operator_env
 from silentblue.errors import SilentBlueError, UsageError
 from silentblue.assess import prepare_graph
+from silentblue.manifests import ruleset_digest
 from silentblue.model import HttpModelClient, ModelClient, configured_model
 from silentblue.models import (
     ANALYSIS_STAGES,
@@ -35,6 +36,14 @@ from silentblue.reach import product_gap
 from silentblue.report import build_report, write_report
 from silentblue.runtime import StageContext
 from silentblue.stages import STAGE_RUNNERS
+from silentblue.workspace import (
+    REMEDIATION_SUBDIR,
+    assert_workspace_subdir,
+    manifest_dir_for,
+    remediation_dir_for,
+    repo_workspace,
+    report_dir_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +54,10 @@ def run_scan(
     stop_after: str = "d9",
     config_path: Path | None = None,
     state_dir: Path | None = None,
+    output_dir: Path | None = None,
     manifest_dir: Path | None = None,
     resume: bool = False,
+    fresh: bool = False,
     cwd: Path | None = None,
     argv: list[str] | None = None,
     profile: str | None = None,
@@ -82,27 +93,36 @@ def run_scan(
     try:
         root = _require_repo(repo)
         repo_name = root.name
+        if resume and fresh:
+            raise UsageError("--fresh and --resume cannot be used together")
         load_operator_env(root, cwd or Path.cwd())
         config = _apply_budget_env(_prepare_model(load_config(config_path, cwd or Path.cwd(), root, profile)))
         profile_name = config.profile
         selected = _stages_for(stop_after)
         state_root = resolve_state_dir(state_dir, root)
-        _assert_output_available(root, config.output.dirname)
+        _assert_output_available(root, config.output.dirname, output_dir=output_dir, cwd=cwd)
         active = _model_client(config, client)
         ctx = StageContext(config, active)
         ctx.state_dir = state_root
+        ctx.output_dir = output_dir
+        ctx.cwd = cwd
         ctx.on_progress = on_progress
         ctx.on_usage = on_usage
         ctx.stop_event = stop_event
         run_id = _run_id(root, config)
         store = CheckpointStore(state_root / "runs" / run_id)
-        if resume:
+        if fresh:
+            prune_repo_runs(state_root, root)
+            store.reset()
+        elif resume:
             store.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         else:
             store.reset()
         now = datetime.now(timezone.utc)
         state = RunState(
             tool_version=__version__,
+            ruleset_digest=ruleset_digest(),
+            fresh=fresh,
             run_id=run_id,
             repo=str(root),
             repo_name=repo_name,
@@ -118,10 +138,10 @@ def run_scan(
             from silentblue.supply import apply_advisories
 
             state = apply_advisories(state, fetch=advisory_fetch)
-        elif retain_advisories and state.scope is not None:
+        elif retain_advisories and not fresh and state.scope is not None:
             from silentblue.supply import retain_advisories as _retain_advisories
 
-            previous = _previous_report(root, config.output.dirname)
+            previous = _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=cwd)
             if previous is not None:
                 state, kept_note = _retain_advisories(state, previous)
         degraded = state.degraded
@@ -147,8 +167,18 @@ def run_scan(
                 generated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 profile=config.profile,
                 state_dir=state_root,
+                output_dir=output_dir,
+                cwd=cwd,
             )
-            path = write_report(report, root, config.output.dirname, now, formats=formats)
+            path = write_report(
+                report,
+                root,
+                config.output.dirname,
+                now,
+                formats=formats,
+                output_dir=output_dir,
+                cwd=cwd,
+            )
         except Exception:
             outcomes["d9"] = "not_run"
             raise
@@ -187,9 +217,18 @@ def run_scan(
         message = redact(str(exc))
         logger.exception("scan failed")
     try:
+        resolved_manifest_dir = (
+            manifest_dir
+            if manifest_dir is not None
+            else (
+                manifest_dir_for(repo, None, output_dir=output_dir, cwd=cwd)
+                if repo.expanduser().is_dir()
+                else (cwd or Path.cwd())
+            )
+        )
         manifest_path = str(
             _write_manifest(
-                manifest_dir or cwd or Path.cwd(),
+                resolved_manifest_dir,
                 argv=argv or [],
                 repo_name=repo_name,
                 run_id=run_id,
@@ -207,8 +246,8 @@ def run_scan(
                 rate_known=rate_known,
             )
         )
-    except OSError as exc:
-        logger.warning("manifest was not written: %s", exc.strerror or "unwritable")
+    except (OSError, SilentBlueError) as exc:
+        logger.warning("manifest was not written: %s", getattr(exc, "strerror", None) or str(exc) or "unwritable")
     return ScanResult(
         exit_code=exit_code,
         message=message,
@@ -282,6 +321,73 @@ def estimate_repo(
     return 0, "\n".join(lines)
 
 
+def clean_repo(
+    *,
+    repo: Path,
+    state_dir: Path | None = None,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+    config_path: Path | None = None,
+    include_all: bool = False,
+) -> tuple[int, str]:
+    """Clear generated scan reports, remediation cases, manifests, and cached checkpoints for a repository."""
+
+    import shutil
+
+    configure_logging()
+    root = _require_repo(repo)
+    config = load_config(config_path, cwd or Path.cwd(), root)
+    state_root = resolve_state_dir(state_dir, root)
+    ws = repo_workspace(root, output_dir=output_dir, cwd=cwd)
+    report_dir = report_dir_for(root, config.output.dirname, output_dir=output_dir, cwd=cwd)
+    remediation_dir = remediation_dir_for(root, output_dir=output_dir, cwd=cwd)
+    removed_files = 0
+    if report_dir.exists() and not is_reparse_point(report_dir) and not is_within(root, report_dir):
+        if include_all:
+            removed_files += sum(1 for item in report_dir.rglob("*") if item.is_file())
+            shutil.rmtree(report_dir, ignore_errors=True)
+        else:
+            keep = {"threat-model.json", "threat-model.html"}
+            for item in list(report_dir.iterdir()):
+                if is_reparse_point(item):
+                    continue
+                if item.name in keep:
+                    continue
+                if item.is_dir():
+                    removed_files += sum(1 for sub in item.rglob("*") if sub.is_file())
+                    shutil.rmtree(item, ignore_errors=True)
+                elif item.is_file():
+                    try:
+                        item.unlink()
+                        removed_files += 1
+                    except OSError:
+                        continue
+    removed_cases = 0
+    if remediation_dir.exists() and not is_reparse_point(remediation_dir) and not is_within(root, remediation_dir):
+        removed_cases = sum(1 for item in remediation_dir.glob("*.json") if item.is_file())
+        shutil.rmtree(remediation_dir, ignore_errors=True)
+    if ws.exists() and not is_reparse_point(ws) and not is_within(root, ws):
+        for manifest_item in list(ws.glob("run_manifest_*.json")):
+            if manifest_item.is_file() and not is_reparse_point(manifest_item):
+                try:
+                    manifest_item.unlink()
+                    removed_files += 1
+                except OSError:
+                    continue
+    removed_runs = prune_repo_runs(state_root, root)
+    lines = [
+        f"silentblue {__version__}",
+        f"repo: {root.name}",
+        f"output workspace: {ws}",
+        f"cleared report files: {removed_files}",
+        f"cleared remediation cases: {removed_cases}",
+        f"cleared checkpoints: {removed_runs}",
+    ]
+    if not include_all and (report_dir / "threat-model.json").is_file():
+        lines.append("kept: threat-model.json (pass --all to remove threat model too)")
+    return 0, "\n".join(lines)
+
+
 def resolve_state_dir(flag: Path | None, repo: Path) -> Path:
     """Choose a writable state directory outside the repository."""
 
@@ -320,7 +426,12 @@ def _run_stages(
         if stage == "d9":
             continue
         if stage == "d4" and resume:
-            partial = store.load_partial(stage, repo=state.repo, tool_version=state.tool_version)
+            partial = store.load_partial(
+                stage,
+                repo=state.repo,
+                tool_version=state.tool_version,
+                ruleset_digest=state.ruleset_digest,
+            )
             if partial is not None:
                 state = partial.model_copy(update={"stop_after": state.stop_after})
                 ctx.note_loaded(state)
@@ -334,7 +445,12 @@ def _run_stages(
                 on_status(f"stage {stage} skipped")
             continue
         if resume and not reran:
-            loaded = store.load(stage, repo=state.repo, tool_version=state.tool_version)
+            loaded = store.load(
+                stage,
+                repo=state.repo,
+                tool_version=state.tool_version,
+                ruleset_digest=state.ruleset_digest,
+            )
             if loaded is not None:
                 state = loaded.model_copy(update={"stop_after": state.stop_after})
                 ctx.note_loaded(state)
@@ -375,12 +491,15 @@ def _require_repo(repo: Path) -> Path:
     return root
 
 
-def _assert_output_available(repo: Path, dirname: str) -> None:
-    output = repo / dirname
-    if is_reparse_point(output) or (output.exists() and not output.is_dir()):
-        raise UsageError("report directory must be a real directory inside the repository")
-    if output.exists() and not is_within(repo, output):
-        raise UsageError("report directory must be a real directory inside the repository")
+def _assert_output_available(
+    repo: Path,
+    dirname: str,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> None:
+    ws = repo_workspace(repo, output_dir=output_dir, cwd=cwd)
+    assert_workspace_subdir(repo, ws, dirname, label="report directory")
 
 
 def _run_id(repo: Path, config: AppConfig) -> str:
@@ -426,10 +545,19 @@ def _advisory_failure(note: str) -> str:
     return f"The advisory check did not complete. {detail}"
 
 
-def _previous_report(root: Path, dirname: str) -> FinalReport | None:
+def _previous_report(
+    root: Path,
+    dirname: str,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> FinalReport | None:
     """Load the report a new opening scan may keep advisory rows from."""
 
-    path = root / dirname / "findings.json"
+    try:
+        path = report_dir_for(root, dirname, output_dir=output_dir, cwd=cwd) / "findings.json"
+    except UsageError:
+        return None
     if is_reparse_point(path) or not path.is_file():
         return None
     try:

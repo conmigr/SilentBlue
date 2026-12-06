@@ -22,7 +22,7 @@ from silentblue.remediate import run_remediate
 from silentblue.cost import format_usd
 from silentblue.report import parse_formats
 from silentblue.model import configured_model, route_status
-from silentblue.runner import estimate_repo, resolve_state_dir, run_scan
+from silentblue.runner import clean_repo, estimate_repo, resolve_state_dir, run_scan
 from silentblue.session import run_session
 from silentblue.validate import run_validate
 
@@ -89,11 +89,20 @@ def estimate(
 def run(
     repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False),
     state_dir: Path | None = typer.Option(None, "--state-dir"),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", help="External root for per-repo scan outputs (default: ./scans)."
+    ),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
 ) -> None:
     """Open a session. Type /help at the prompt."""
 
-    code = run_session(repo, state_dir=state_dir, manifest_dir=manifest_dir, router=True)
+    code = run_session(
+        repo,
+        state_dir=state_dir,
+        output_dir=output_dir,
+        manifest_dir=manifest_dir,
+        router=True,
+    )
     raise typer.Exit(code=code)
 
 
@@ -103,6 +112,9 @@ def scan(
     stop_after: str = typer.Option("d9", "--stop-after"),
     config: Path | None = typer.Option(None, "--config"),
     state_dir: Path | None = typer.Option(None, "--state-dir"),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", help="External root for per-repo scan outputs (default: ./scans)."
+    ),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
     profile: str | None = typer.Option(None, "--profile", help="detect or assess."),
     report_format: str = typer.Option(
@@ -111,6 +123,7 @@ def scan(
         help="Comma-separated list: json, md, sarif, html, pdf, yaml.",
     ),
     resume: bool = typer.Option(False, "--resume"),
+    fresh: bool = typer.Option(False, "--fresh", help="Ignore previous findings and checkpoints."),
     osv: bool = typer.Option(False, "--osv", help="Query OSV for pinned PyPI and npm packages."),
 ) -> None:
     """Scan a repository and write the selected report formats."""
@@ -125,8 +138,10 @@ def scan(
         stop_after=stop_after,
         config_path=config,
         state_dir=state_dir,
+        output_dir=output_dir,
         manifest_dir=manifest_dir,
         resume=resume,
+        fresh=fresh,
         cwd=Path.cwd(),
         argv=[redact(item) for item in sys.argv],
         profile=profile,
@@ -157,6 +172,7 @@ def remediate(
     fix: bool = typer.Option(False, "--fix", help="Apply patches the policy gate accepted."),
     findings: Path | None = typer.Option(None, "--findings"),
     config: Path | None = typer.Option(None, "--config"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
 ) -> None:
     """Write one remediation case per confirmed gap."""
@@ -167,6 +183,7 @@ def remediate(
         fix=fix,
         findings=findings,
         config_path=config,
+        output_dir=output_dir,
         manifest_dir=manifest_dir,
         cwd=Path.cwd(),
         argv=[redact(item) for item in sys.argv],
@@ -184,6 +201,7 @@ def validate(
     repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False),
     case: str | None = typer.Option(None, "--case", help="One sb1_ case id."),
     config: Path | None = typer.Option(None, "--config"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
 ) -> None:
     """Record a host verdict for each remediation case."""
@@ -192,6 +210,7 @@ def validate(
         repo=repo,
         case_id=case,
         config_path=config,
+        output_dir=output_dir,
         manifest_dir=manifest_dir,
         cwd=Path.cwd(),
         argv=[redact(item) for item in sys.argv],
@@ -210,6 +229,7 @@ def deploy(
     snapshot: Path | None = typer.Option(None, "--snapshot", help="Account file outside the repository."),
     deploy_dir: Path | None = typer.Option(None, "--deploy-dir", help="Extra directory of deployment files."),
     findings: Path | None = typer.Option(None, "--findings"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
 ) -> None:
     """Review the declared deployment and one named URL."""
@@ -220,6 +240,7 @@ def deploy(
         snapshot=snapshot,
         deploy_dir=deploy_dir,
         findings=findings,
+        output_dir=output_dir,
         manifest_dir=manifest_dir,
         cwd=Path.cwd(),
         argv=[redact(item) for item in sys.argv],
@@ -241,6 +262,7 @@ def deploy(
 def ingest(
     repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False),
     sarif: Path = typer.Option(..., "--sarif", exists=True, dir_okay=False),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
 ) -> None:
     """Import SARIF 2.1.0 results into a Silent Blue report."""
@@ -248,6 +270,7 @@ def ingest(
     result = run_ingest(
         repo=repo,
         sarif=sarif,
+        output_dir=output_dir,
         manifest_dir=manifest_dir,
         cwd=Path.cwd(),
         argv=[redact(item) for item in sys.argv],
@@ -264,6 +287,7 @@ def ingest(
 def batch_scan(
     repo_list: Path = typer.Option(..., "--list", exists=True, dir_okay=False),
     state_dir: Path | None = typer.Option(None, "--state-dir"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
 ) -> None:
     """Scan each repository in a list. The detect profile makes no model calls."""
@@ -271,6 +295,7 @@ def batch_scan(
     result = run_batch(
         repo_list=repo_list,
         state_dir=state_dir,
+        output_dir=output_dir,
         manifest_dir=manifest_dir,
         cwd=Path.cwd(),
         argv=[redact(item) for item in sys.argv],
@@ -307,6 +332,32 @@ def gc(
     typer.echo(f"{action}: {len(removed)}")
     for path in removed:
         typer.echo(path.name)
+
+
+@app.command()
+def clean(
+    repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False),
+    state_dir: Path | None = typer.Option(None, "--state-dir"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
+    config: Path | None = typer.Option(None, "--config"),
+    include_all: bool = typer.Option(False, "--all", help="Remove accepted threat model files too."),
+) -> None:
+    """Clear generated scan reports, remediation cases, and cached checkpoints for a repository."""
+
+    try:
+        code, message = clean_repo(
+            repo=repo,
+            state_dir=state_dir,
+            output_dir=output_dir,
+            cwd=Path.cwd(),
+            config_path=config,
+            include_all=include_all,
+        )
+    except SilentBlueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+    _emit(message.splitlines(), stream=sys.stderr if code else sys.stdout)
+    raise typer.Exit(code=code)
 
 
 def main() -> None:

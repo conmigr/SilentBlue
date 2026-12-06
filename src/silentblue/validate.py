@@ -39,6 +39,7 @@ from silentblue.playbooks import playbook_for
 from silentblue.redact import configure_logging, redact
 from silentblue.runner import _model_client, _prepare_model, _require_repo
 from silentblue.runtime import StageContext
+from silentblue.workspace import manifest_dir_for, remediation_dir_for
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,7 @@ def run_validate(
     repo: Path,
     case_id: str | None = None,
     config_path: Path | None = None,
+    output_dir: Path | None = None,
     manifest_dir: Path | None = None,
     cwd: Path | None = None,
     argv: list[str] | None = None,
@@ -95,16 +97,16 @@ def run_validate(
         load_operator_env(root, cwd or Path.cwd())
         config = _prepare_model(load_config(config_path, cwd or Path.cwd(), root, "assess"))
         active = _model_client(config, client)
-        directory = root / DIRNAME
+        directory = remediation_dir_for(root, output_dir=output_dir, cwd=cwd)
         if not directory.exists():
             raise UsageError("security-remediation is missing; run remediate first")
-        assert_real_dir(root, DIRNAME)
-        selected = _select_cases(root, case_id)
+        assert_real_dir(root, DIRNAME, output_dir=output_dir, cwd=cwd)
+        selected = _select_cases(root, case_id, output_dir=output_dir, cwd=cwd)
         ctx = StageContext(config, active)
         for path in selected:
             case = load_case(path)
             updated = _review_case(root, ctx, case)
-            save_case(root, updated)
+            save_case(root, updated, output_dir=output_dir, cwd=cwd)
             if updated.validation is not None:
                 verdicts[updated.case_id] = updated.validation.verdict
         model_calls = ctx.model_calls
@@ -121,9 +123,18 @@ def run_validate(
         message = redact(str(exc))
         logger.exception("validate failed")
     try:
+        resolved_manifest = (
+            manifest_dir
+            if manifest_dir is not None
+            else (
+                manifest_dir_for(repo, None, output_dir=output_dir, cwd=cwd)
+                if repo.expanduser().is_dir()
+                else (cwd or Path.cwd())
+            )
+        )
         manifest_path = str(
             write_manifest(
-                manifest_dir or cwd or Path.cwd(),
+                resolved_manifest,
                 {
                     "command": "validate",
                     "argv": argv or [],
@@ -147,8 +158,14 @@ def run_validate(
     )
 
 
-def _select_cases(repo: Path, case_id: str | None) -> list[Path]:
-    paths = list_cases(repo)
+def _select_cases(
+    repo: Path,
+    case_id: str | None,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> list[Path]:
+    paths = list_cases(repo, output_dir=output_dir, cwd=cwd)
     if case_id is not None:
         if CASE_ID.fullmatch(case_id) is None:
             raise UsageError("case id is not a Silent Blue case")

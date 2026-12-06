@@ -36,21 +36,52 @@ class CheckpointStore:
             encoding="utf-8",
         )
 
-    def load(self, stage: StageName, *, repo: str, tool_version: str) -> RunState | None:
-        envelope = self._read(stage, repo=repo, tool_version=tool_version)
+    def load(
+        self,
+        stage: StageName,
+        *,
+        repo: str,
+        tool_version: str,
+        ruleset_digest: str = "",
+    ) -> RunState | None:
+        envelope = self._read(
+            stage,
+            repo=repo,
+            tool_version=tool_version,
+            ruleset_digest=ruleset_digest,
+        )
         if envelope is None or not envelope.complete:
             return None
         return envelope.state
 
-    def load_partial(self, stage: StageName, *, repo: str, tool_version: str) -> RunState | None:
+    def load_partial(
+        self,
+        stage: StageName,
+        *,
+        repo: str,
+        tool_version: str,
+        ruleset_digest: str = "",
+    ) -> RunState | None:
         """Return an in-progress checkpoint. A finished stage is not partial."""
 
-        envelope = self._read(stage, repo=repo, tool_version=tool_version)
+        envelope = self._read(
+            stage,
+            repo=repo,
+            tool_version=tool_version,
+            ruleset_digest=ruleset_digest,
+        )
         if envelope is None or envelope.complete:
             return None
         return envelope.state
 
-    def _read(self, stage: StageName, *, repo: str, tool_version: str) -> CheckpointEnvelope | None:
+    def _read(
+        self,
+        stage: StageName,
+        *,
+        repo: str,
+        tool_version: str,
+        ruleset_digest: str = "",
+    ) -> CheckpointEnvelope | None:
         path = self.checkpoint_dir / f"{stage}.json"
         if not path.is_file():
             return None
@@ -64,7 +95,39 @@ class CheckpointStore:
         if envelope.stage != stage or state.repo != repo or state.tool_version != tool_version:
             logger.warning("discarding checkpoint %s", stage)
             return None
+        if ruleset_digest and state.ruleset_digest and state.ruleset_digest != ruleset_digest:
+            logger.warning("discarding stale ruleset checkpoint %s", stage)
+            return None
         return envelope
+
+
+def prune_repo_runs(state_dir: Path, repo: Path) -> int:
+    """Remove cached run directories belonging to a specific repository."""
+
+    runs_root = state_dir / "runs"
+    if not runs_root.is_dir():
+        return 0
+    target = str(repo.expanduser().resolve())
+    removed = 0
+    for run_dir in list(runs_root.iterdir()):
+        if not run_dir.is_dir():
+            continue
+        matched = False
+        checkpoints = run_dir / "checkpoints"
+        if checkpoints.is_dir():
+            for cp in checkpoints.glob("*.json"):
+                try:
+                    data = json.loads(cp.read_text(encoding="utf-8"))
+                    saved_repo = str((data.get("state") or {}).get("repo") or "")
+                except (OSError, json.JSONDecodeError, AttributeError):
+                    continue
+                if saved_repo == target:
+                    matched = True
+                    break
+        if matched:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def prune_runs(

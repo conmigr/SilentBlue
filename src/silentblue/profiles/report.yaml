@@ -9,7 +9,7 @@ review:
   unread_on_own_line: true
 index:
   columns:
-    - Finding #
+    - "Finding #"
     - Severity
     - CVSS
     - Rule

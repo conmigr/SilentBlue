@@ -13,6 +13,7 @@ from silentblue.models import BatchRepoResult, BatchResult
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.redact import configure_logging, redact
 from silentblue.runner import resolve_state_dir, run_scan
+from silentblue.workspace import resolve_output_root
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ def run_batch(
     *,
     repo_list: Path,
     state_dir: Path | None = None,
+    output_dir: Path | None = None,
     manifest_dir: Path | None = None,
     cwd: Path | None = None,
     argv: list[str] | None = None,
@@ -54,7 +56,8 @@ def run_batch(
             result = run_scan(
                 repo=root,
                 state_dir=state,
-                manifest_dir=manifest_dir or cwd or Path.cwd(),
+                output_dir=output_dir,
+                manifest_dir=manifest_dir,
                 cwd=cwd or Path.cwd(),
                 argv=argv or [],
                 profile="detect",
@@ -82,9 +85,15 @@ def run_batch(
         logger.exception("batch failed")
     model_calls = sum(row.model_calls for row in rows)
     try:
+        batch_manifest_dir = (
+            manifest_dir
+            if manifest_dir is not None
+            else resolve_output_root(cwd or Path.cwd(), output_dir=output_dir, cwd=cwd)
+        )
+        batch_manifest_dir.mkdir(parents=True, exist_ok=True)
         summary_path = str(
             write_manifest(
-                manifest_dir or cwd or Path.cwd(),
+                batch_manifest_dir,
                 {
                     "command": "batch",
                     "argv": argv or [],

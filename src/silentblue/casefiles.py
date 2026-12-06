@@ -1,4 +1,4 @@
-"""Case files under security-remediation. Paths stay inside the repository."""
+"""Case files under security-remediation in the external output workspace."""
 
 from __future__ import annotations
 
@@ -10,30 +10,55 @@ from pydantic import ValidationError
 from silentblue.errors import UsageError
 from silentblue.models import CASE_ID, FinalReport, RemediationCase
 from silentblue.paths import is_reparse_point, is_within
+from silentblue.workspace import (
+    REMEDIATION_SUBDIR,
+    REPORT_SUBDIR,
+    assert_workspace_subdir,
+    ensure_repo_workspace,
+    remediation_dir_for,
+    report_dir_for,
+)
 
-DIRNAME = "security-remediation"
+DIRNAME = REMEDIATION_SUBDIR
 _MAX_BYTES = 512 * 1024
 
 
-def assert_real_dir(repo: Path, dirname: str) -> Path:
-    """Refuse a linked or escaped output directory."""
+def assert_real_dir(
+    repo: Path,
+    dirname: str = DIRNAME,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Validate the external remediation directory outside the repository."""
 
-    directory = repo / dirname
-    if is_reparse_point(directory) or (directory.exists() and not directory.is_dir()):
-        raise UsageError("remediation directory must be a real directory inside the repository")
-    if directory.exists() and not is_within(repo, directory):
-        raise UsageError("remediation directory must be a real directory inside the repository")
-    return directory
+    ws = ensure_repo_workspace(repo, output_dir=output_dir, cwd=cwd)
+    return assert_workspace_subdir(repo, ws, dirname, label="remediation directory")
 
 
-def findings_file(repo: Path, explicit: Path | None) -> Path:
-    """Locate findings.json inside the repository."""
+def findings_file(
+    repo: Path,
+    explicit: Path | None,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Locate findings.json in the external workspace (or at an explicit path outside `repo`)."""
 
-    path = explicit if explicit is not None else repo / "security-scan" / "findings.json"
-    if not is_within(repo, path) or is_reparse_point(path) or not path.is_file():
-        if explicit is None and not path.exists():
+    root = repo.expanduser().resolve()
+    if explicit is not None:
+        raw = explicit.expanduser()
+        if is_reparse_point(raw) or not raw.is_file():
+            raise UsageError("findings file must be a real file outside the repository")
+        resolved = raw.resolve()
+        if is_within(root, resolved):
+            raise UsageError("findings file must live outside the repository")
+        return resolved
+    path = report_dir_for(root, REPORT_SUBDIR, output_dir=output_dir, cwd=cwd) / "findings.json"
+    if is_reparse_point(path) or not path.is_file():
+        if not path.exists():
             raise UsageError("findings.json is missing; run a scan first")
-        raise UsageError("findings file must be a real file inside the repository")
+        raise UsageError("findings file must be a real file outside the repository")
     return path
 
 
@@ -59,18 +84,33 @@ def read_source(repo: Path, relative: str) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
-def case_path(repo: Path, case_id: str) -> Path:
+def case_path(
+    repo: Path,
+    case_id: str,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
     if CASE_ID.fullmatch(case_id) is None:
         raise UsageError("case id is not a Silent Blue case")
-    return repo / DIRNAME / f"{case_id}.json"
+    directory = remediation_dir_for(repo, output_dir=output_dir, cwd=cwd)
+    return directory / f"{case_id}.json"
 
 
-def save_case(repo: Path, case: RemediationCase) -> Path:
-    directory = assert_real_dir(repo, DIRNAME)
+def save_case(
+    repo: Path,
+    case: RemediationCase,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    directory = assert_real_dir(repo, DIRNAME, output_dir=output_dir, cwd=cwd)
     directory.mkdir(parents=True, exist_ok=True)
-    path = case_path(repo, case.case_id)
-    if not is_within(repo, path):
-        raise UsageError("case path must stay inside the repository")
+    path = directory / f"{case.case_id}.json"
+    if CASE_ID.fullmatch(case.case_id) is None:
+        raise UsageError("case id is not a Silent Blue case")
+    if is_within(repo.expanduser().resolve(), path.resolve()):
+        raise UsageError("case path must stay outside the repository")
     _atomic_write(path, case.model_dump_json(indent=2, exclude_none=True) + "\n")
     return path
 
@@ -79,13 +119,19 @@ def load_case(path: Path) -> RemediationCase:
     return RemediationCase.model_validate_json(path.read_text(encoding="utf-8"))
 
 
-def list_cases(repo: Path) -> list[Path]:
-    directory = repo / DIRNAME
-    if is_reparse_point(directory) or not directory.is_dir() or not is_within(repo, directory):
+def list_cases(
+    repo: Path,
+    *,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> list[Path]:
+    directory = remediation_dir_for(repo, output_dir=output_dir, cwd=cwd)
+    if is_reparse_point(directory) or not directory.is_dir():
         return []
+    root = repo.expanduser().resolve()
     found: list[Path] = []
     for path in sorted(directory.glob("sb1_*.json")):
-        if path.is_file() and not is_reparse_point(path) and is_within(repo, path):
+        if path.is_file() and not is_reparse_point(path) and not is_within(root, path.resolve()):
             found.append(path)
     return found
 

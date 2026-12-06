@@ -39,13 +39,13 @@ python -m silentblue scan --repo examples/sample
 
 `setup` checks Python, config, the state directory, the OSV URL, and whether a CA bundle can be loaded. It makes no model call and does not call OSV. A ready detect setup prints `env file: absent`, `config: ok (detect)`, `state: ok`, `model_calls: 0`, `assess key: absent`, `Provider:`, `Model:`, `Endpoint:`, `ca bundle: ok`, and `osv url:` with the endpoint. It also prints `This check does not call the model.` `ca bundle: missing` is followed by the reason and the `.env` setting that fixes it. The next lines are the estimate and scan commands for `examples/sample`.
 
-`estimate` prints the file count and `model_calls: 0`. `scan` writes the report and leaves `examples/sample/app.py` unchanged. The sample query is built by concatenation, so the report contains one `sql-unparameterized` finding. Open:
+`estimate` prints the file count and `model_calls: 0`. `scan` writes the report outside the scanned repository under `./scans/<repo>/` (or `--output-dir` / `SILENTBLUE_OUTPUT_DIR`) and leaves `examples/sample` completely untouched. The sample query is built by concatenation, so the report contains one `sql-unparameterized` finding. Open:
 
 ```text
-examples/sample/security-scan/findings.json
+scans/sample/security-scan/findings.json
 ```
 
-The same run also writes Markdown, SARIF, HTML, and PDF next to `findings.json`. A finished review is titled `SilentBlue <repository> Assessment`. An unfinished model review is titled `SilentBlue <repository> Partial` and names the unread paths. The summary count is the product gaps. Test secrets, specimens, and docs stay in Other open rows. The copy then has an index, then each finding as `rho-1` with Title, CVSS, Description, Why it matters, Impact, Evidence, and Remediation. Evidence is a fenced block. HTML and PDF use the CLI blue for the title and section headings, a light blue ground behind evidence, and a footer with the version and the assessment date. `--format json,md` writes only those two. Add `yaml` to the list when you want `<repo>_<timestamp>_report.yaml`, the same record as `findings.json`. The default list is `json,md,sarif,html,pdf`. A `run_manifest_*.json` file is written in the current directory. `.gitignore` leaves out `.env`, `security-scan/`, `security-remediation/`, and `run_manifest_*.json`. `.env.example` stays in the tree.
+The same run also writes `latest.html`, `latest.md`, and timestamped Markdown, SARIF, HTML, and PDF files next to `findings.json` (archiving earlier timestamped reports into `history/`). A finished review is titled `SilentBlue <repository> Assessment`. An unfinished model review is titled `SilentBlue <repository> Partial` and names the unread paths. The summary count is the product gaps. Test secrets, specimens, and docs stay in Other open rows. The copy then has an index, then each finding as `rho-1` with Title, CVSS, Description, Why it matters, Impact, Evidence, and Remediation. Evidence is a fenced block. HTML and PDF use the CLI blue for the title and section headings, a light blue ground behind evidence, and a footer with the version and the assessment date. `--format json,md` writes only those two. Add `yaml` to the list when you want `<repo>_<timestamp>_report.yaml`, the same record as `findings.json`. The default list is `json,md,sarif,html,pdf`. A `run_manifest_*.json` file is written in `scans/<repo>/` (unless `--manifest-dir` overrides it). `.gitignore` leaves out `.env`, `scans/`, `security-scan/`, `security-remediation/`, and `run_manifest_*.json`. `.env.example` stays in the tree.
 
 `estimate` prints `estimated_cost_usd` before any model call. A detect estimate is `0.0000`. An assess estimate is a list-price allowance from the dated table in the package, bounded by the call and excerpt caps. The scan prints `actual_cost_usd` from the token counts the provider returns. When those counts are missing, the actual cost is `unknown`. Set both `SILENTBLUE_PRICE_INPUT_PER_MILLION` and `SILENTBLUE_PRICE_OUTPUT_PER_MILLION` to price a model that is not in the table.
 
@@ -53,7 +53,7 @@ To scan a repository you maintain, replace `examples/sample` with that path. The
 
 ## Session
 
-This is the session half of [How to run](#how-to-run). A new repository and a repository that already has `security-scan` start with the same command. The opening scan tells you which branch to follow. Assessment, deploy, remediate, and validate are part of this workflow. Open a new `run --repo` for each repository in a set.
+This is the session half of [How to run](#how-to-run). A new repository and a repository that already has a report under `scans/<repo>/security-scan` start with the same command. The opening scan tells you which branch to follow. Assessment, deploy, remediate, and validate are part of this workflow. Open a new `run --repo` for each repository in a set.
 
 Prepare once from this directory, using the install and `setup` commands in [Run a detect scan](#run-a-detect-scan). Set the API key in [Use a model](#use-a-model) before the assessment. Detect, `/model draft`, `/model assume`, and `/model accept` make no model call and do not need the key.
 
@@ -69,7 +69,7 @@ On macOS and Linux:
 python -m silentblue run --repo /path/to/repo
 ```
 
-The session runs a detect scan first. On a terminal each step ends with `working`, `done`, or `waiting`, then a blank line, then the prompt. The prompt is `silentblue>` when the harness is waiting for a command and `yes/no>` when a confirmation is open. The accepted answers stay `yes` and `no`. A pipe keeps the stage lines, such as `d0  completed` and `d4  running`, so a script can see that a step finished. The scan replaces `<repo>/security-scan/findings.json` and writes Markdown, SARIF, HTML, and PDF beside it. Source stays unchanged. On a terminal, the prompt, `working`, `done`, `waiting`, labels, finding numbers, and slash commands use one blue. The rest stays the terminal default. Set `NO_COLOR` to turn the blue off. `/help` is short. `/help scan`, `/help findings`, and `/help model` show one group.
+The session runs a detect scan first. On a terminal each step ends with `working`, `done`, or `waiting`, then a blank line, then the prompt. The prompt is `silentblue>` when the harness is waiting for a command and `yes/no>` when a confirmation is open. The accepted answers stay `yes` and `no`. A pipe keeps the stage lines, such as `d0  completed` and `d4  running`, so a script can see that a step finished. The scan writes `scans/<repo>/security-scan/findings.json` and writes Markdown, SARIF, HTML, and PDF beside it while leaving the target repository untouched. On a terminal, the prompt, `working`, `done`, `waiting`, labels, finding numbers, and slash commands use one blue. The rest stays the terminal default. Set `NO_COLOR` to turn the blue off. `/help` is short. `/help scan`, `/help findings`, and `/help model` show one group.
 
 A question such as `what model am I using?` names the provider, model, endpoint, and price. It does not call the model. `why is the CA bundle missing?` is answered from the Python running the session. The same cases are written out in the [troubleshooting guide](docs/troubleshooting.md). The answer names that Python, the certificate-store result, and what still runs while the bundle is missing. A sentence maps to the same tools as the slash commands. `show findings`, `scan osv`, and `accept the threat model` are enough, and a small typo such as `shwo findngs` still maps. When two tools are about equally close, the session prints `ask` and runs neither. `/status` prints a `next` line chosen from the threat-model state. The harness owns that step. The model does not.
 
@@ -85,7 +85,7 @@ Type `/status` and follow the row for the `threat model` line. The comprehensive
 | `/status`  | What the opening scan did                                                 | Comprehensive steps                                          |
 | ---------- | ------------------------------------------------------------------------- | ------------------------------------------------------------ |
 | `none`     | Severity order. No threat-model file yet.                                 | [New repository](#new-repository)                            |
-| `draft`    | Severity order. A draft is in the repository and has not been accepted.   | [New repository](#new-repository). This replaces the draft. |
+| `draft`    | Severity order. A draft exists in `scans/<repo>/security-scan` and has not been accepted. | [New repository](#new-repository). This replaces the draft. |
 | `accepted` | Cited files first, with a threat-model line on each gap.                  | [Existing repository](#existing-repository)                  |
 | `stale`    | Severity order. The draft changed, or a cited file is no longer in scope. | [New repository](#new-repository). This replaces the draft. |
 
@@ -116,7 +116,7 @@ flowchart TD
 
 1. Type `/status`.
 2. Type `/scan osv`. The session prints the OSV URL, the package count, and the CA bundle result, then asks `Continue? yes/no`. `CA bundle: missing` is followed by what to set in `.env`. Type `yes`. Type `no` to leave the detect report unchanged.
-3. Type `/model draft assess`. The session prints `estimated_cost_usd` and asks `Continue? yes/no`. Type `yes`. This spends one model call. It writes `security-scan/threat-model.json` and `threat-model.html` from the current findings, including the advisory rows, and adds the assumptions from that call. The copy in the repository stays a draft.
+3. Type `/model draft assess`. The session prints `estimated_cost_usd` and asks `Continue? yes/no`. Type `yes`. This spends one model call. It writes `scans/<repo>/security-scan/threat-model.json` and `threat-model.html` from the current findings, including the advisory rows, and adds the assumptions from that call. The file in `scans/<repo>/security-scan` stays a draft until accepted.
 4. Type `show model`. `/model` is the same command. Type `/model assume <text>` when you want another assumption. That changes the draft hash.
 5. Type `/model accept`. The hash is stored under the state directory, outside the repository. Findings stay open. An assess scan uses the model only after this step.
 6. Type `/scan assess osv`. The session prints the cost estimate and the OSV preview, then asks `Continue? yes/no` once. Type `yes`. This spends the assess budget and queries OSV again, so the advisory rows stay in the report. The review reads files named by the accepted model first, then files that already have a gap.
@@ -155,7 +155,7 @@ The order that cites those rows in the threat model is [New repository](#new-rep
 
 ### Assessment
 
-Run this after `/model accept`. The review writes its file list before the first model call: files named by the accepted threat model, source files changed since that model was committed, untracked source, then in-repo imports of those files. If the threat model was never committed, or git cannot be read, the list is the source tree and the report says so. The comprehensive command is `/scan assess osv`.
+Run this after `/model accept`. The review writes its file list before the first model call: files named by the accepted threat model, source files changed since the commit when that model was accepted, untracked source, then in-repo imports of those files. If the repository has no recorded git commit at acceptance, or git cannot be read, the list is the source tree and the report says so. The comprehensive command is `/scan assess osv`.
 
 1. Type `/scan assess osv`. The session prints `estimated_cost_usd` and the OSV preview, then asks `Continue? yes/no` once.
 2. Type `yes` to run the assess profile and query OSV. Type `no` to keep the current report. `no` makes no model call and sends no query.
@@ -163,7 +163,7 @@ Run this after `/model accept`. The review writes its file list before the first
 
 `/scan assess` without `osv` runs the same review and drops the advisory rows. Use it when this report should stay offline.
 
-A large tree stays one scan and one `findings.json`. The estimate also prints `workers`, `estimated_units`, `source_files`, and `files_in_budget`. That estimate assumes the source tree and one model call per unit. After `yes`, the prompt returns and the review runs in the background. Type `/status` for the stage, units finished, and model calls. Type `/findings` for the last finished report. Type `/quit` to stop after the units already started, then `/scan resume` later to continue the same file list. Resume finishes units already started. It does not send another OSV query, and the report it writes has no advisory rows. Run `/scan osv` again after it when you want them. `SILENTBLUE_MAX_CALLS` can stop the review before every list path is read. The summary then says `Model review incomplete` and `Partial assessment`, and it names the unread paths. Resume with `/scan resume`. The product-gap count is separate from test secrets and specimens. `/triage confirm <case id> <reason>` records that a test secret cannot authenticate, bound to a hash of that line. It also states how many gaps came from detectors and how many came from OSV. A cited file and line becomes a finding on the first reply. That finding stays open until a later reply cites the line that shows the control in place. Replies are saved under the state directory, outside the repository.
+A large tree stays one scan and one `findings.json`. The estimate also prints `workers`, `estimated_units`, `source_files`, and `files_in_budget`. That estimate assumes the source tree and one model call per unit. After `yes`, the prompt returns and the review runs in the background. Type `/status` for the stage, units finished, and model calls. Type `/findings` for the last finished report. Type `/quit` to stop after the units already started, then `/scan resume` later to continue the same file list. Resume finishes units already started. It does not send another OSV query, and the report it writes has no advisory rows. Run `/scan osv` again after it when you want them. `SILENTBLUE_MAX_CALLS` can stop the review before every list path is read. The summary then says `Model review incomplete` and `Partial assessment`, and it names the unread paths. Resume with `/scan resume`. The product-gap count is separate from test secrets and specimens. `/triage confirm <case id> <reason>` records that a test secret cannot authenticate, bound to a hash of that line. It also states how many gaps came from detectors and how many came from OSV. A cited file and line becomes a finding on the first reply. That finding stays open until a later reply cites a line that shows the control in place, or until the cited line or file changes on disk or Silent Blue's ruleset changes (which automatically evicts stale carried findings). Use `/scan fresh` (`--fresh` on the command line) to ignore prior findings and checkpoints on a rerun, or `/clean` (`silentblue clean --repo <dir>`) to delete generated reports, cases, and checkpoints for that repository. Replies are saved under the state directory, outside the repository.
 
 ### Leave and follow up
 
@@ -176,7 +176,7 @@ python -m silentblue remediate --repo C:\path\to\repo
 python -m silentblue validate --repo C:\path\to\repo
 ```
 
-`remediate` writes `<repo>/security-remediation/<case_id>.json` for each gap whose verdict is `detector` or `confirmed`. The model reviews the finding the way a developer would: whether the pattern is real on this path, and what a real run does if the change is applied. A case is proposed only when that change is viable. A patch that would crash, drop the result, leave the old call in place, or require a variable the project never sets is refused, and the case says why. Source stays unchanged. Add `--fix` only when you want an accepted patch applied. `validate` records a verdict from a read-only review and leaves source unchanged. Both need the API key.
+`remediate` writes `scans/<repo>/security-remediation/<case_id>.json` for each gap whose verdict is `detector` or `confirmed`. The model reviews the finding the way a developer would: whether the pattern is real on this path, and what a real run does if the change is applied. A case is proposed only when that change is viable. A patch that would crash, drop the result, leave the old call in place, or require a variable the project never sets is refused, and the case says why. Source stays unchanged. Add `--fix` only when you want an accepted patch applied. `validate` records a verdict from a read-only review and leaves source unchanged. Both need the API key.
 
 Accept the threat model from the prompt. A later one-shot `scan` or `scan --profile assess` uses that acceptance and does not ask again. One-shot commands do not open the prompt.
 
@@ -220,7 +220,7 @@ python -m silentblue run --repo C:\path\to\repo
 
 ### Several repositories
 
-A frontend, a backend, and a component library are three reviews. Each keeps its own `security-scan/findings.json` and its own threat model. Finish them in that order. Run deploy once, on the repository that holds the edge (proxy, load balancer, ingress, or Terraform), after the other reports exist.
+A frontend, a backend, and a component library are three reviews. Each keeps its own `scans/<repo>/security-scan/findings.json` and its own threat model. Finish them in that order. Run deploy once, on the repository that holds the edge (proxy, load balancer, ingress, or Terraform), after the other reports exist.
 
 Command line. Run the comprehensive scan for each path after that path's threat model is accepted. The list below is the order, not one shell loop. On macOS and Linux, use `/src/web`, `/src/api`, `/src/ui`, and `/src/infra`.
 
@@ -363,7 +363,7 @@ deploy(
 
 On macOS and Linux the same calls use `"/src/web"`, `"/src/api"`, `"/src/ui"`, `"/path/to/account.json"`, and `"/src/infra"`.
 
-`scan` uses detect until `profile="assess"`. `osv=True` queries OSV for that call. `deploy` makes no model call.
+`scan` uses detect until `profile="assess"`. `osv=True` queries OSV for that call, `fresh=True` ignores prior findings and checkpoints, and `output_dir=...` overrides the `./scans` base directory. `clean(repo)` removes generated reports, remediation cases, and checkpoints for one repository. `deploy` makes no model call.
 
 ## Use a model
 
@@ -392,7 +392,7 @@ python -m silentblue remediate --repo examples/sample
 python -m silentblue validate --repo examples/sample
 ```
 
-`remediate` writes `examples/sample/security-remediation/<case_id>.json` and does not change source. Add `--fix` only when you want an accepted patch applied. Without a key, these three commands exit 2 and write no report.
+`remediate` writes `scans/sample/security-remediation/<case_id>.json` and does not change source. Add `--fix` only when you want an accepted patch applied. Without a key, these three commands exit 2 and write no report.
 
 Put the env file at `~/.silentblue/.env` instead when you scan this Silent Blue checkout. That path is the home directory on Windows, macOS, and Linux. On Windows it is the user profile, and Python accepts the `~` spelling. A `.env` inside the repository being scanned is ignored.
 
@@ -401,22 +401,24 @@ Put the env file at `~/.silentblue/.env` instead when you scan this Silent Blue 
 ```powershell
 python -m silentblue doctor
 python -m silentblue batch --list examples/repos.txt
-python -m silentblue ingest --repo examples/sample --sarif examples/sample/security-scan/<timestamp>_report.sarif
+python -m silentblue ingest --repo examples/sample --sarif scans/sample/security-scan/<timestamp>_report.sarif
+python -m silentblue clean --repo examples/sample
 python -m silentblue gc
 ```
 
-`doctor` repeats the setup checks, including the model route, and makes no network call. The [troubleshooting guide](docs/troubleshooting.md) starts from that output. `batch` runs a detect scan for each path in the list. Blank lines and lines that start with `#` are skipped. `ingest` reads a SARIF 2.1.0 file. Use the `*_report.sarif` file from the scan you just ran. `gc` prunes old checkpoints and leaves reports on disk.
+`doctor` repeats the setup checks, including the model route, and makes no network call. The [troubleshooting guide](docs/troubleshooting.md) starts from that output. `batch` runs a detect scan for each path in the list. Blank lines and lines that start with `#` are skipped. `ingest` reads a SARIF 2.1.0 file. Use the `*_report.sarif` file from the scan you just ran. `clean` removes generated reports, remediation cases, and cached checkpoints for one repository (`--all` removes the drafted threat model too). `gc` prunes old checkpoints and leaves reports on disk.
 
-Artifacts land in `<repo>/security-scan/`:
+Artifacts land outside the scanned repository in `scans/<repo>/security-scan/` (or `<output-dir>/<repo>/security-scan/` when `--output-dir` or `SILENTBLUE_OUTPUT_DIR` is set):
 
 - `findings.json` — typed report, replaced on the next scan. This is the file an agent should read
-- `<repo>_<timestamp>_report.md` — the same findings as labeled text. Each gap starts at `## Finding <number>:`
+- `latest.md`, `latest.html`, `latest.pdf`, `latest.sarif` — canonical copies of the latest run
+- `<repo>_<timestamp>_report.md` — the same findings as labeled text. Earlier timestamped reports rotate into `history/`
 - `<repo>_<timestamp>_report.html` — the same labels in one self-contained file
 - `<repo>_<timestamp>_report.pdf` — the Markdown text
 - `<repo>_<timestamp>_report.sarif` — SARIF 2.1.0 for code-scanning tools
 - `<repo>_<timestamp>_report.yaml` — the same fields as `findings.json`. Written only when `--format` includes `yaml`
 
-A run manifest is written to the working directory, or to `--manifest-dir`. Checkpoints live under the state directory (`SILENTBLUE_STATE_DIR`, or `~/.silentblue/state`), which must sit outside the repository. That state path is the home directory on Windows, macOS, and Linux.
+A run manifest is written to `scans/<repo>/` (or to `--manifest-dir`). Checkpoints live under the state directory (`SILENTBLUE_STATE_DIR`, or `~/.silentblue/state`), which must sit outside the repository. That state path is the home directory on Windows, macOS, and Linux.
 
 ## Pipeline
 
@@ -451,12 +453,13 @@ An assess run still reads source when the model names no controls. The report is
 | `doctor`    | Same checks, with no network calls. Reports whether a CA bundle loads           |
 | `estimate`  | Count in-scope files and bytes                                                  |
 | `run`       | Open the session prompt after a detect scan. Sentences map to the slash commands. `/cost` totals this session. The step order is in How to run |
-| `scan`      | Run the detect pipeline. `--profile assess` adds the model review. `--osv` queries OSV |
+| `scan`      | Run the detect pipeline. `--profile assess` adds the model review. `--osv` queries OSV. `--fresh` ignores prior findings and checkpoints. `--output-dir` sets the external output root |
 | `deploy`    | Review edge files and one named URL. Appends gaps to the current report         |
-| `remediate` | Write case files under `security-remediation`. `--fix` applies accepted patches |
+| `remediate` | Write case files under `scans/<repo>/security-remediation`. `--fix` applies accepted patches |
 | `validate`  | Record a host verdict on each case. Source stays unchanged                      |
 | `ingest`    | Import SARIF 2.1.0 results into the report                                      |
 | `batch`     | Detect-scan every repository in a list                                          |
+| `clean`     | Remove generated reports, remediation cases, manifests, and checkpoints for one repository (`--all` removes the threat model too) |
 | `gc`        | Prune old checkpoints. Reports already written are left in place                |
 
 
@@ -472,7 +475,7 @@ An assess run still reads source when the model names no controls. The report is
 | 2    | The config, scope, path, or a missing assess credential refused the run |
 
 
-An empty scope exits 2 and writes no report. A symlinked `security-scan` directory exits 2 and is not followed. The meaning of each failure line is in the [troubleshooting guide](docs/troubleshooting.md).
+An empty scope exits 2 and writes no report. An `--output-dir` inside the scanned repository, or a symlinked output directory, exits 2 and is not followed. The meaning of each failure line is in the [troubleshooting guide](docs/troubleshooting.md).
 
 ## Configuration
 
@@ -484,7 +487,7 @@ Scope defaults skip VCS metadata, virtual environments, `node_modules`, build ou
 
 ## Findings
 
-Each finding names a control family, a rule, a file and line, a case id, a path role, and a remediation note. The role is `product`, `test`, `specimen`, or `docs`. The product-gap count is the release gate. The other roles stay on the record. Case ids look like `sb1_` plus 32 hexadecimal characters. They join `findings.json`, the Markdown report, the SARIF `partialFingerprints["sbFindingId/v1"]` field, and `security-remediation/<case_id>.json`. `findings.json` is schema `1.1`. Every finding has a report `number`, a CVSS v3.1 score, and a CVSS vector. A source finding's vector is the one named for its rule, in the same band as its severity. An OSV finding keeps the score and vector from the advisory, plus `advisory_id` and the package `component`. A source finding's component is the file. Severity remains the Silent Blue rank used to order the report.
+Each finding names a control family, a rule, a file and line, a case id, a path role, and a remediation note. The role is `product`, `test`, `specimen`, or `docs`. Runnable scripts under `scripts/`, `tools/`, and `bin/` remain `product` paths and receive reachability and remediation checks; tests and local probes use verdict `hygiene` (`Severity: info`, `CVSS: none`). Unreachable source patterns use verdict `latent` (`Severity: low` or `info`, `CVSS: none`). The product-gap count is the release gate. The other roles stay on the record. Case ids look like `sb1_` plus 32 hexadecimal characters. They join `findings.json`, the Markdown report, the SARIF `partialFingerprints["sbFindingId/v1"]` field, and `scans/<repo>/security-remediation/<case_id>.json`. `findings.json` is schema `1.1`. Active source findings carry a report `number`, a CVSS v3.1 score, and a CVSS vector in the same band as their severity. An OSV finding keeps the score and vector from the advisory (or `Severity: low` and `unrated by upstream advisory` when the advisory carries no score), plus `advisory_id` and the package `component`. Unimported packages close as `already_clear`, and backup or unreferenced requirement snapshots (`requirements_backup.txt`, `requirements.old`, etc.) close as `inactive_manifest`. A source finding's component is the file. Severity remains the Silent Blue rank used to order the report.
 
 In Markdown, HTML, PDF, and `/finding`, the heading is the display number, such as `rho-1` for a repository named Rhodiumroot. `/finding 1` and `/finding rho-1` open that same gap. A sentence under the heading gives the severity, rule, file, line, and case id. The finding then uses Title, CVSS, Description, Why it matters, Impact, Evidence, and Remediation. Threat model appears when that finding has one. Evidence is a fenced block named with the file. Remediation names the file and line and the control to write there. It does not include a proof of concept. A dependency advisory names the lockfile, the fixed version when one is newer than the installed version, and the command that refreshes that lockfile. Certificate verification stays on. The JSON summary is repeated at the end under Record. The YAML file uses the `findings.json` field names rather than these labels.
 
@@ -504,9 +507,9 @@ python -m pytest
 Python callers use `silentblue.sdk`:
 
 ```python
-from silentblue.sdk import deploy, scan
+from silentblue.sdk import clean, deploy, scan
 ```
 
-`scan` uses the detect profile unless `profile="assess"` is set. Pass `osv=True` to query OSV. `deploy` makes no model call. The call order for one repository and for several is in [From code](#from-code). The CI workflow in `.github/workflows/silentblue.yml` runs the test suite and a detect scan. That scan does not pass `--osv`.
+`scan` uses the detect profile unless `profile="assess"` is set. Pass `osv=True` to query OSV, `fresh=True` to ignore prior findings and checkpoints, or `output_dir=...` to override `./scans`. `clean` clears generated outputs and checkpoints for a repository. `deploy` makes no model call. The call order for one repository and for several is in [From code](#from-code). The CI workflow in `.github/workflows/silentblue.yml` runs the test suite and a detect scan. That scan does not pass `--osv`.
 
 See [docs/architecture.md](docs/architecture.md) for the stage contracts and the safety boundaries.
