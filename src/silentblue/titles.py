@@ -1,4 +1,4 @@
-"""Short finding titles. A title is one line. Packages and evidence stay in the body."""
+"""Short finding titles without trailing sentence periods."""
 
 from __future__ import annotations
 
@@ -11,10 +11,19 @@ _GENERIC = re.compile(
 _LIMIT = 80
 
 
-def specific_title(title: str, *, rule_id: str, file: str, description: str) -> str:
-    """One line that names the defect. A generic or list-length title is replaced."""
+def clean_title(text: str) -> str:
+    """Normalize whitespace and strip any trailing period (preserving '...' ellipsis)."""
 
-    body = " ".join(title.split()).strip(" .")
+    body = " ".join(text.split()).strip()
+    while body.endswith(".") and not body.endswith("..."):
+        body = body[:-1].rstrip()
+    return body
+
+
+def specific_title(title: str, *, rule_id: str, file: str, description: str) -> str:
+    """One line that names the defect, with no trailing period."""
+
+    body = clean_title(title)
     if (
         body
         and not _GENERIC.match(body)
@@ -35,7 +44,7 @@ def specific_title(title: str, *, rule_id: str, file: str, description: str) -> 
     cleaned_rule = re.sub(r"^assessment-", "", rule_id)
     label = " ".join(part for part in cleaned_rule.replace("_", " ").split("-") if part)
     text = f"{label} in {name}" if name else label or "Finding"
-    return _clip(text[:1].upper() + text[1:])
+    return _clip(clean_title(text[:1].upper() + text[1:]))
 
 
 def _first(text: str) -> str:
@@ -43,11 +52,11 @@ def _first(text: str) -> str:
     if not body:
         return ""
     piece = re.split(r"(?<=[.!?])\s", body, maxsplit=1)[0]
-    return piece.strip(" .")
+    return clean_title(piece.rstrip("!?"))
 
 
 def _clip(text: str) -> str:
     if len(text) <= _LIMIT:
-        return text
+        return clean_title(text)
     room = text[: _LIMIT - 3].rsplit(" ", 1)[0]
-    return (room or text[: _LIMIT - 3]).rstrip() + "..."
+    return (room or text[: _LIMIT - 3]).rstrip(" .") + "..."

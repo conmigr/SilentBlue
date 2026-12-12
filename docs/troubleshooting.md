@@ -14,14 +14,14 @@ python -m silentblue doctor
 
 ## Where reports and manifests are stored
 
-Silent Blue never writes reports, threat models, remediation cases, or run manifests inside the repository being scanned. By default, outputs for `--repo C:\path\to\RodiumRoot` are written under `./scans/RodiumRoot/`:
+Silent Blue never writes reports, threat models, remediation cases, or run manifests inside the repository being scanned. By default, outputs for `--repo C:\path\to\MyApp` are written under `./scans/MyApp/`:
 
-- `scans/RodiumRoot/security-scan/findings.json` — typed JSON record
-- `scans/RodiumRoot/security-scan/latest.html` and `latest.md` — canonical copies of the latest run
-- `scans/RodiumRoot/security-scan/<repo>_<timestamp>_report.*` — timestamped reports (prior runs automatically rotate into `scans/RodiumRoot/security-scan/history/`)
-- `scans/RodiumRoot/security-scan/threat-model.json` and `threat-model.html` — threat model draft
-- `scans/RodiumRoot/security-remediation/sb1_<case>.json` — remediation case files
-- `scans/RodiumRoot/run_manifest_*.json` — run manifests
+- `scans/MyApp/security-scan/findings.json` — typed JSON record
+- `scans/MyApp/security-scan/latest.html` and `latest.md` — canonical copies of the latest run
+- `scans/MyApp/security-scan/<repo>_<timestamp>_report.*` — timestamped reports (prior runs automatically rotate into `scans/MyApp/security-scan/history/`)
+- `scans/MyApp/security-scan/threat-model.json` and `threat-model.html` — threat model draft
+- `scans/MyApp/security-remediation/sb1_<case>.json` — remediation case files
+- `scans/MyApp/run_manifest_*.json` — run manifests
 
 Override the base `./scans` directory with `--output-dir <dir>` on the command line or `SILENTBLUE_OUTPUT_DIR=<dir>` in `.env`. If two different repositories share the same folder name, Silent Blue automatically separates the second workspace as `scans/<name>-<hash>/`.
 

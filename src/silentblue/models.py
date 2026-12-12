@@ -331,10 +331,10 @@ class FinalReport(BaseModel):
     advisory_fingerprint: str = ""
     stages: dict[str, StageOutcome]
     metrics: Metrics
-    coverage: CoverageLedger | None = None
     edge_passed: list[str] = Field(default_factory=list)
     findings: list[Finding]
     dropped: list[DroppedFinding]
+    coverage: CoverageLedger | None = None
 
     @model_validator(mode="after")
     def case_ids_are_assigned(self) -> FinalReport:

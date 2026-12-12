@@ -50,7 +50,7 @@ def test_report_yaml_names_the_reading_fields():
 
 def test_unread_paths_start_on_their_own_line():
     report = FinalReport(
-        version="0.9.3",
+        version="0.9.4",
         repo_name="sample",
         profile="assess",
         stop_after="d9",
@@ -186,7 +186,7 @@ def test_a_localhost_default_is_not_rewritten(tmp_path):
 
 def test_remediation_code_uses_the_evidence_color():
     report = FinalReport(
-        version="0.9.3",
+        version="0.9.4",
         repo_name="sample",
         profile="detect",
         stop_after="d9",

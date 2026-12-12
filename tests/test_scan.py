@@ -122,8 +122,8 @@ def test_full_scan_reports_agree_and_redact(workspace):
     assert "**Remediation:**" in markdown
     assert "**Why it matters:**" in markdown
     assert "**Impact:**" in markdown
-    assert "Apply this in " in markdown
-    assert "Do not add a proof-of-concept" in markdown
+    assert "```fix\n" in markdown
+    assert "The evidence is the code to change" not in markdown
     assert list((workspace["out"] / "security-scan").glob("*_report.yaml")) == []
     ids = [item["case_id"] for item in reported]
     assert len(ids) == len(set(ids))

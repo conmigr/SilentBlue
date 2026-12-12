@@ -118,6 +118,7 @@ def ruleset_digest() -> str:
     base = Path(__file__).resolve().parent
     names = (
         "assess.py",
+        "catalog.py",
         "coverage.py",
         "detectors.py",
         "evidence.py",

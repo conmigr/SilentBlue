@@ -20,6 +20,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from silentblue.catalog import rule_context
 from silentblue.manifests import (
     active_requirement_files,
     is_inactive_manifest,
@@ -1116,7 +1117,8 @@ def _findings_for(
         line=package.line,
         description=(
             f"The advisories are {listed}. "
-            f"They name {package.ecosystem} package {package.name} {package.version}.{relation}"
+            f"They name {package.ecosystem} package {package.name} {package.version}, which is imported by "
+            f"runtime code in this repository and lacks the upstream security fixes.{relation}"
         ),
         remediation="\n\n".join(notes),
         snippet=_snippet(package.text),
@@ -1370,6 +1372,8 @@ def _gap(
     remediation: str,
     confidence: float,
 ) -> Finding:
+    ctx = rule_context(rule_id)
+    rich_description = ctx.description if ctx is not None else description
     return Finding(
         rule_id=rule_id,
         control_family=_OSV_FAMILY,
@@ -1377,7 +1381,7 @@ def _gap(
         title=title,
         file=path,
         line=number,
-        description=description,
+        description=rich_description,
         remediation=remediation,
         snippet=_snippet(line),
         confidence=confidence,

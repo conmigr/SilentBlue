@@ -28,8 +28,8 @@ from silentblue.roles import path_role
 from silentblue.scanledger import ledger_from_state
 from silentblue.redact import redact
 from silentblue.reach import apply_reach, product_gap
-from silentblue.repair import APPLY_MARK, apply_note
-from silentblue.titles import specific_title
+from silentblue.repair import synthesize_remediation
+from silentblue.titles import clean_title, specific_title
 from silentblue.workspace import assert_workspace_subdir, ensure_repo_workspace
 
 _LEVEL = {
@@ -194,6 +194,11 @@ def write_report(
     if "json" in selected:
         payload = report.model_dump(mode="json")
         _atomic_write(findings, json.dumps(payload, indent=2) + "\n")
+        if report.coverage is not None:
+            _atomic_write(
+                directory / "coverage.json",
+                json.dumps(report.coverage.model_dump(mode="json"), indent=2) + "\n",
+            )
     if "md" in selected:
         rendered_md = render_markdown(report)
         written = directory / f"{module}_{stamp}_report.md"
@@ -484,21 +489,15 @@ def _present(finding: Finding, number: int) -> Finding:
         version="",
         purl=finding.file,
     )
-    remediation = finding.remediation
-    if (
-        finding.verdict not in {"hygiene", "latent"}
-        and not remediation.startswith("No safe patch.")
-        and APPLY_MARK not in remediation
-        and _is_code_edit_guidance(finding.origin, remediation)
-    ):
-        remediation = apply_note(finding.file, finding.line, remediation, origin=finding.origin)
-    title = specific_title(
-        finding.title,
-        rule_id=finding.rule_id,
-        file=finding.file,
-        description=finding.description,
+    title = clean_title(
+        specific_title(
+            finding.title,
+            rule_id=finding.rule_id,
+            file=finding.file,
+            description=finding.description,
+        )
     )
-    return finding.model_copy(
+    updated = finding.model_copy(
         update={
             "number": number,
             "title": title,
@@ -507,9 +506,10 @@ def _present(finding: Finding, number: int) -> Finding:
             "cvss_vector": vector,
             "cvss_version": version,
             "component": component,
-            "remediation": remediation,
         }
     )
+    remediation = synthesize_remediation(updated)
+    return updated.model_copy(update={"remediation": remediation})
 
 
 def _band_severity(score: float) -> str:

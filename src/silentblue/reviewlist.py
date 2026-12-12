@@ -13,7 +13,7 @@ from pathlib import Path
 
 from silentblue.manifests import active_requirement_files, is_inactive_manifest
 from silentblue.models import ScopeResult
-from silentblue.paths import is_reparse_point, is_within
+from silentblue.paths import is_reparse_point, is_within, parse_python_ast
 from silentblue.redact import redact
 from silentblue.scope import is_source_path
 from silentblue.threat import acceptance_path, threat_status
@@ -193,9 +193,8 @@ def _import_paths(repo: Path, relative: str) -> list[str]:
 
 
 def _python_imports(repo: Path, relative: str, text: str) -> list[str]:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
+    tree = parse_python_ast(text, filename=relative)
+    if tree is None:
         return []
     parent = Path(relative).parent
     found: list[str] = []

@@ -692,3 +692,189 @@ def test_target_repo_remains_strictly_untouched_and_collision_names_separate(wor
     assert slot_b.name.startswith("service-")
     assert list(slot_b.glob("run_manifest_*.json"))
 
+
+def test_no_syntax_warning_on_invalid_escape_sequences_in_target_repo(workspace):
+    import warnings
+    from silentblue.graph import build_graph
+    from silentblue.models import ScopeConfig
+    from silentblue.reviewlist import build_review_list
+    from silentblue.scope import collect_scope
+
+    repo = workspace["repo"]
+    # Put non-raw regex escape sequences on line 77 in both Python and JS files
+    padding = "\n" * 76
+    (repo / "legacy_regex.py").write_text(
+        padding + 'PATTERN = "\\s+\\d+\\w+\\.py"\ndef run(request, conn):\n    conn.execute("SELECT * FROM t WHERE k = " + request.args.get("k"))\n',
+        encoding="utf-8",
+    )
+    (repo / "client_regex.js").write_text(
+        padding + 'const re = "\\s+\\d+";\nlocalStorage.setItem("authToken", token);\n',
+        encoding="utf-8",
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        scope = collect_scope(repo, ScopeConfig())
+        build_graph(repo, scope)
+        build_review_list(repo, scope, workspace["state"])
+        res = run_scan(repo=repo, state_dir=workspace["state"], manifest_dir=workspace["manifests"])
+
+    syntax_warnings = [w for w in caught if issubclass(w.category, SyntaxWarning)]
+    assert syntax_warnings == [], f"Unexpected SyntaxWarnings: {[str(w.message) for w in syntax_warnings]}"
+    assert res.exit_code == 1
+
+
+def test_large_repo_report_puts_findings_first_and_rolls_up_coverage_in_appendix(tmp_path):
+    from silentblue.models import CoverageLedger, CoverageRow, DroppedFinding, FinalReport, Metrics
+    from silentblue.reading import render_html, render_markdown, render_pdf
+
+    rows = [
+        CoverageRow(
+            path=f"pkg_{i % 12}/mod_{i}.py",
+            language="python",
+            families=["injection", "secrets"],
+            model_state="read" if i < 50 else "unread",
+        )
+        for i in range(500)
+    ]
+    unread = [row.path for row in rows if row.model_state == "unread"]
+    findings = [
+        Finding(
+            case_id="sb1_" + f"{1:032x}",
+            number=1,
+            rule_id="unsafe-deserialization",
+            control_family="deserialization",
+            severity="high",
+            title="Decoder can construct objects.",
+            file="pkg_0/mod_0.py",
+            line=10,
+            description="This line passes data into pickle.loads. The entry point is load_payload.",
+            remediation="Replace pickle.loads with json.loads.\n\n```python\nimport json\n\ndata = json.loads(raw_payload)\n```",
+            snippet="data = pickle.loads(request.data)",
+            confidence=0.9,
+            cvss_score=8.8,
+            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+            cvss_version="3.1",
+            role="product",
+        ),
+        *[
+            Finding(
+                case_id="sb1_" + f"{i + 10:032x}",
+                number=i + 2,
+                rule_id="hardcoded-secret",
+                control_family="secrets",
+                severity="info",
+                title="Test token in fixture.",
+                file=f"tests/test_{i}.py",
+                line=3,
+                description="Test secret.",
+                remediation="Test or local probe path. Confirm this exercises local fixtures only.",
+                snippet='token = "[REDACTED]"',
+                confidence=0.8,
+                verdict="hygiene",
+                role="test",
+            )
+            for i in range(35)
+        ],
+    ]
+    dropped = [
+        DroppedFinding(rule_id="sql-unparameterized", file=f"pkg_1/mod_{i}.py", line=4, reason="bound_parameter")
+        for i in range(60)
+    ]
+    report = FinalReport(
+        version="0.9.4",
+        repo_name="largerepo",
+        profile="assess",
+        stop_after="d9",
+        generated_at="2026-12-11T00:00:00Z",
+        summary="Scanned 500 files.",
+        stages={"d0": "completed", "d9": "completed"},
+        metrics=Metrics(
+            files=500,
+            bytes=250_000,
+            languages={"python": 500},
+            primary_language="python",
+            manifests=[],
+            control_hints=[],
+            findings=len(findings),
+            dropped=len(dropped),
+            model_paths=500,
+            model_paths_read=50,
+            model_review="incomplete",
+        ),
+        findings=findings,
+        dropped=dropped,
+        coverage=CoverageLedger(saturated=True, model_saturated=False, rows=rows, unread=unread, stop="budget"),
+    )
+
+    md = render_markdown(report)
+    html = render_html(report)
+    pdf = render_pdf(report)
+
+    # 1. Findings appear BEFORE Appendix; no raw file dump in Review or Scope
+    assert md.index("## Summary") < md.index("## Findings") < md.index("## Appendix")
+    front = md.split("## Findings", 1)[0]
+    assert "pkg_7/mod_295.py" not in front
+    assert "450 review paths remain unread" in front
+
+    # 2. PDF stays compact (nowhere near 200 pages!) even with 500 files & 450 unread paths
+    page_count = pdf.count(b"/Type /Page ")
+    assert page_count <= 20, f"Expected compact PDF, got {page_count} pages"
+
+    # 3. JSON serialization puts findings BEFORE dropped and coverage
+    dumped_keys = list(report.model_dump(mode="json").keys())
+    assert dumped_keys.index("findings") < dumped_keys.index("dropped")
+    assert dumped_keys.index("findings") < dumped_keys.index("coverage")
+    assert "Directory" in html and "pkg_0/" in html
+
+
+def test_titles_have_no_period_and_descriptions_impacts_remediations_are_concrete(workspace):
+    from silentblue.layout import finding_view
+
+    repo = workspace["repo"]
+    (repo / "loader.py").write_text(
+        "import pickle\n"
+        "import yaml\n\n"
+        "def load_session(request, conn):\n"
+        "    obj = pickle.loads(request.data)\n"
+        '    conn.execute("SELECT * FROM users WHERE name = " + request.args.get("name"))\n'
+        "    return obj\n\n"
+        "def load_config(request):\n"
+        "    cfg = yaml.load(request.form['cfg'])\n"
+        "    return cfg\n",
+        encoding="utf-8",
+    )
+    run_scan(repo=repo, state_dir=workspace["state"], manifest_dir=workspace["manifests"])
+    report = _load_report(workspace)
+    html = (workspace["out"] / "security-scan" / "latest.html").read_text(encoding="utf-8")
+    md = (workspace["out"] / "security-scan" / "latest.md").read_text(encoding="utf-8")
+    assert (workspace["out"] / "security-scan" / "coverage.json").is_file()
+
+    assert len(report.findings) >= 3
+    for idx, finding in enumerate(report.findings, start=1):
+        # Titles never end with a period
+        assert not finding.title.endswith("."), f"Title ended with period: {finding.title}"
+        assert f"**Title:** {finding.title}\n" in md
+        cli_text = "\n".join(finding_view(report.repo_name, idx, finding))
+        assert f"  {finding.title}\n" in cli_text
+
+        # Garbage boilerplate is completely gone and concrete code block is present
+        assert "The evidence is the code to change" not in finding.remediation
+        assert "Write the replacement in that file" not in finding.remediation
+        assert "```" in finding.remediation
+
+    deser_rows = [f for f in report.findings if f.rule_id == "unsafe-deserialization"]
+    assert len(deser_rows) == 2
+    for row in deser_rows:
+        assert "A loader can turn a stream into objects." not in row.description
+        assert "deserializer" in row.description.lower()
+        why, impact = matter(row)
+        assert why != row.description
+        assert "remote code execution" in impact.lower() or "arbitrary" in impact.lower()
+        assert not impact.startswith("The entry point is ")
+        assert "The entry point is load_" in impact
+    assert any("yaml.safe_load" in r.remediation for r in deser_rows)
+    assert any("json.loads" in r.remediation for r in deser_rows)
+    assert "<pre><code>" in html
+
+
