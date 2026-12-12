@@ -26,7 +26,7 @@ _BLUE = "\033[38;2;79;125;176m"
 
 HELP_SHORT = """\
 /status     Where this session is
-/findings   The gaps, or /finding rho-1 for one
+/findings   The gaps, or /finding sam-1 for one
 /scan       Detect. /scan osv and /scan assess ask first
 /model      Draft or accept the threat model
 /report     The HTML, PDF, and JSON that were written
@@ -57,7 +57,7 @@ Findings
   /findings osv         Only the OSV rows
   /findings counts      Count by control category and severity
   /findings categories  Gaps grouped by control category
-  /finding <number>     One gap. A case id or rho-1 also works
+  /finding <number>     One gap. A case id or sam-1 also works
   /report               Paths of the written reports
   /exclusions           Directories left out of the scan
   /skills               Harness skills. /skill <name> shows one
@@ -186,6 +186,9 @@ def labeled(label: str, body: str, *, indent: int = 2) -> list[str]:
 def finding_view(repo_name: str, number: int, finding: Finding) -> list[str]:
     """One finding for the terminal. The report labels, without Markdown marks."""
 
+    from silentblue.reading import _repair_parts
+    from silentblue.titles import clean_title
+
     shown = display_id(repo_name, number)
     why, impact = matter(finding)
     case = finding.case_id or "unassigned"
@@ -204,7 +207,7 @@ def finding_view(repo_name: str, number: int, finding: Finding) -> list[str]:
         f"{accent(shown)}  {severity(finding.severity)}",
         "",
     ]
-    lines.extend(labeled("Title", _sentence(finding.title)))
+    lines.extend(labeled("Title", clean_title(finding.title) or "Finding"))
     lines.append("")
     lines.extend(labeled("Severity", finding.severity))
     lines.append("")
@@ -233,7 +236,12 @@ def finding_view(repo_name: str, number: int, finding: Finding) -> list[str]:
         lines.append("")
         lines.extend(labeled("Threat model", _sentence(finding.threat_note)))
     lines.append("")
-    lines.extend(labeled("Remediation", finding.remediation.strip() or "This finding has no repair text."))
+    prose, code = _repair_parts(finding.remediation.strip())
+    lines.extend(labeled("Remediation", prose or "This finding has no repair text."))
+    if code:
+        lines.append("")
+        for raw in code:
+            lines.append(("    " + raw) if raw else "")
     lines.append("")
     lines.append("/findings returns to the list.")
     return lines

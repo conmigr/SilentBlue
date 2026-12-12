@@ -68,11 +68,11 @@ def test_small_typos_map_to_the_same_command():
     findings = interpret("shwo findngs")
     scan = interpret("scna osv")
     numbered = interpret("findng 12")
-    prefixed = interpret("finding rho-1")
+    prefixed = interpret("finding sam-1")
     assert findings.action == "tool" and findings.command == "/findings"
     assert scan.action == "tool" and scan.command == "/scan osv"
     assert numbered.action == "tool" and numbered.command == "/finding 12"
-    assert prefixed.action == "tool" and prefixed.command == "/finding rho-1"
+    assert prefixed.action == "tool" and prefixed.command == "/finding sam-1"
 
 
 def test_a_slash_command_stays_exact():

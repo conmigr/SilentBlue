@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from silentblue.catalog import rule_context
 from silentblue.evidence import assembled_sql_verdict
 from silentblue.models import Finding
 from silentblue.redact import redact
@@ -345,6 +346,8 @@ def _hit(
     snippet = redact(line.strip())
     if len(snippet) > 240:
         snippet = snippet[:240]
+    ctx = rule_context(rule_id, verdict=verdict)
+    rich_description = ctx.description if ctx is not None else description
     return Finding(
         rule_id=rule_id,
         control_family=control_family,
@@ -352,7 +355,7 @@ def _hit(
         title=title,
         file=path,
         line=number,
-        description=description,
+        description=rich_description,
         remediation=remediation,
         snippet=snippet,
         confidence=confidence,

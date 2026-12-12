@@ -1,8 +1,10 @@
-"""Repository boundary checks."""
+"""Repository boundary checks and warning-safe Python AST parsing."""
 
 from __future__ import annotations
 
+import ast
 import os
+import warnings
 from pathlib import Path
 
 
@@ -35,3 +37,14 @@ def is_within(root: Path, candidate: Path) -> bool:
         return True
     prefix = root_key.rstrip("\\/") + os.sep
     return candidate_key.startswith(prefix)
+
+
+def parse_python_ast(source: str, filename: str = "<source>") -> ast.Module | None:
+    """Parse untrusted repository Python code without emitting SyntaxWarning."""
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        try:
+            return ast.parse(source, filename=filename)
+        except (SyntaxError, ValueError):
+            return None

@@ -11,6 +11,7 @@ import hashlib
 import re
 from pathlib import Path
 
+from silentblue.catalog import rule_context
 from silentblue.coverage import extra_findings
 from silentblue.coverage import mention_patterns as coverage_mentions
 from silentblue.evidence import fixture_secret, is_document, literal_masks, live_secret, quote_only, sql_clusters
@@ -605,6 +606,8 @@ def _make(
     snippet = redact(line.strip())
     if len(snippet) > 240:
         snippet = snippet[:240]
+    ctx = rule_context(rule_id, verdict=verdict)
+    rich_description = ctx.description if ctx is not None else description
     return Finding(
         rule_id=rule_id,
         control_family=control_family,
@@ -612,7 +615,7 @@ def _make(
         title=title,
         file=path,
         line=number,
-        description=description,
+        description=rich_description,
         remediation=remediation,
         snippet=snippet,
         confidence=confidence,

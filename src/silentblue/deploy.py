@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from silentblue.catalog import rule_context
 from silentblue.casefiles import findings_file, load_report
 from silentblue.workspace import manifest_dir_for
 from silentblue.envfile import load_operator_env
@@ -810,19 +811,30 @@ def _gap(
     remediation: str,
     verdict: str,
 ) -> Finding:
-    return Finding(
+    from silentblue.repair import synthesize_remediation
+    from silentblue.supply import cvss_for
+
+    ctx = rule_context(rule_id)
+    rich_desc = f"{description.rstrip('. ')}. {ctx.description}" if ctx is not None else description
+    chosen = cvss_for(rule_id, severity)
+    score, vector, version = (chosen[0], chosen[1], "3.1") if chosen is not None else (None, "", "")
+    draft = Finding(
         rule_id=rule_id,
         control_family="deployment",
         severity=severity,  # type: ignore[arg-type]
         title=title,
         file=file,
         line=max(line, 1),
-        description=redact(description),
+        description=redact(rich_desc),
         remediation=remediation,
         confidence=0.8 if verdict == "observed" else 0.7,
         origin="deployment",
         verdict=verdict,  # type: ignore[arg-type]
+        cvss_score=score,
+        cvss_vector=vector,
+        cvss_version=version,
     )
+    return draft.model_copy(update={"remediation": synthesize_remediation(draft)})
 
 
 def _merge(

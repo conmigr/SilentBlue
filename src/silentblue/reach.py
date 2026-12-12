@@ -20,7 +20,7 @@ from silentblue.manifests import (
     is_inactive_manifest,
 )
 from silentblue.models import DroppedFinding, Finding, ScopeResult
-from silentblue.paths import is_reparse_point, is_within
+from silentblue.paths import is_reparse_point, is_within, parse_python_ast
 from silentblue.roles import path_role
 
 _REACH_RULES = frozenset(
@@ -179,7 +179,7 @@ def _one(
     lines = text.splitlines()
     if finding.line < 1 or finding.line > len(lines):
         return _guard(finding, sources), None
-    entry = _entry(text, finding.line, calls, origin=finding.origin)
+    entry = _entry(text, finding.line, calls, origin=finding.origin, filename=finding.file)
     if entry:
         return _guard(_note_entry(finding, entry), sources), None
     if scored:
@@ -196,7 +196,7 @@ def _note_entry(finding: Finding, entry: str) -> Finding:
 
 
 def _guard(finding: Finding, sources: dict[str, str]) -> Finding:
-    if finding.verdict in {"hygiene", "latent"}:
+    if finding.verdict in {"hygiene", "latent"} or finding.origin != "assessment":
         return finding
     file_text = sources.get(finding.file, "")
     repo_text = "\n".join(sources.values())
@@ -315,6 +315,7 @@ def _entry(
     calls: dict[str, list[tuple[str, list[str]]]],
     *,
     origin: str = "detector",
+    filename: str = "<source>",
 ) -> str:
     """Name the entry that passes outside input. Empty means none reaches this line."""
 
@@ -322,15 +323,15 @@ def _entry(
     if line_no < 1 or line_no > len(lines):
         return ""
     line = lines[line_no - 1]
-    func, is_route = _enclosing_detail(text, line_no)
+    func, is_route = _enclosing_detail(text, line_no, filename=filename)
     if _UNTRUSTED.search(line) and not _CONFIG.search(line):
         return func or f"line {line_no}"
-    names = _line_identifiers(text, line_no, line)
+    names = _line_identifiers(text, line_no, line, filename=filename)
     if is_route and names:
         return func or f"line {line_no}"
     if not names:
         return ""
-    positions = _param_indexes(text, func, names) if func else []
+    positions = _param_indexes(text, func, names, filename=filename) if func else []
     callers = calls.get(func, []) if func else []
     if not callers:
         if not positions:
@@ -352,11 +353,10 @@ def _entry(
     return ""
 
 
-def _line_identifiers(text: str, line_no: int, line: str) -> list[str]:
+def _line_identifiers(text: str, line_no: int, line: str, *, filename: str = "<source>") -> list[str]:
     names = [item for group in _NAME.findall(line) for item in group if item]
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
+    tree = parse_python_ast(text, filename=filename) if filename.endswith(".py") or filename == "<source>" else None
+    if tree is None:
         return list(dict.fromkeys(names))
     for node in ast.walk(tree):
         start = getattr(node, "lineno", 0)
@@ -380,10 +380,9 @@ def _literal_args(value: str) -> bool:
     return re.fullmatch(r"""['\"].*['\"]|\d+|None|True|False""", value.strip()) is not None
 
 
-def _param_indexes(text: str, func: str, names: list[str]) -> list[int]:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
+def _param_indexes(text: str, func: str, names: list[str], *, filename: str = "<source>") -> list[int]:
+    tree = parse_python_ast(text, filename=filename) if filename.endswith(".py") or filename == "<source>" else None
+    if tree is None:
         return []
     wanted = set(names)
     for node in ast.walk(tree):
@@ -404,10 +403,9 @@ def _enclosing(text: str, line_no: int) -> str:
     return func
 
 
-def _enclosing_detail(text: str, line_no: int) -> tuple[str, bool]:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
+def _enclosing_detail(text: str, line_no: int, *, filename: str = "<source>") -> tuple[str, bool]:
+    tree = parse_python_ast(text, filename=filename) if filename.endswith(".py") or filename == "<source>" else None
+    if tree is None:
         return "", False
     found = ""
     is_route = False
@@ -463,12 +461,11 @@ def _read(repo: Path, relative: str) -> str | None:
 
 def _calls(sources: dict[str, str]) -> dict[str, list[tuple[str, list[str]]]]:
     found: dict[str, list[tuple[str, list[str]]]] = {}
-    for text in sources.values():
-        if "(" not in text:
+    for relative, text in sources.items():
+        if not relative.endswith(".py") or "(" not in text:
             continue
-        try:
-            tree = ast.parse(text)
-        except SyntaxError:
+        tree = parse_python_ast(text, filename=relative)
+        if tree is None:
             continue
 
         class _Walk(ast.NodeVisitor):

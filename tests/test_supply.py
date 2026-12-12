@@ -259,7 +259,7 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
     assert "The parsed fixed version is 2.32.4" in first["remediation"]
     assert "requests==2.32.4" in first["remediation"]
     assert "python -m pip install -r requirements.txt" in first["remediation"]
-    assert "Do not add a proof-of-concept" in first["remediation"]
+    assert "```sh\n" in first["remediation"]
     assert "not 2.32.3" in first["remediation"]
     assert "does not name a fixed version" in first["remediation"]
     assert "The advisory data is missing a patched version" in first["remediation"]

@@ -12,16 +12,25 @@ from pathlib import Path
 
 import yaml
 
+from silentblue.catalog import rule_context
 from silentblue.cost import format_usd
-from silentblue.models import FinalReport, Finding
+from silentblue.models import CoverageLedger, FinalReport, Finding
+from silentblue.playbooks import why_it_matters
 from silentblue.reach import HYGIENE_SENTENCE, LATENT_SENTENCE
+from silentblue.titles import clean_title
 
 _BLUE = "0.310 0.490 0.690"
 _LIGHT = "0.910 0.941 0.969"
 _ENTRY = re.compile(r"The entry point is [^.]+.")
+_INLINE_PATH_CAP = 20
+_APPENDIX_DIR_CAP = 25
+_APPENDIX_ROW_CAP = 20
 _PROSE_LEAD = re.compile(
     r"^(?:If|For|With|From|Return|Use|Set|Move|Apply|Leave|Do|Confirm|Point|Delete|"
-    r"Replace|Keep|After|No|This|The|An|A|In|Check|Review|Serve|Send|Attach|Put|Renew)\s"
+    r"Replace|Keep|After|No|This|The|An|A|In|Check|Review|Serve|Send|Attach|Put|Renew|"
+    r"Remove|Upgrade|Upgrading|Execute|Strip|Validate|Canonicalize|Restrict|Generate|"
+    r"Enforce|Extract|Re-enable|Restore|Fetch|Download|Overwrite|Bind|Terminate|Ensure|"
+    r"Place|Default|Load|Escape|Decode|Pass|Track)\s"
 )
 _STRICT_CODE_LINE = re.compile(
     r"^\s*(?:"
@@ -54,30 +63,10 @@ _DROP_SENTENCE = {
     "fixed_clause": "The inserted text is a fixed clause.",
     "fixture": "The value is a fixture, not a live credential.",
     "duplicate": "The same rule already covers a nearby line.",
+    "mentioned": "The pattern appears only inside a string literal, docstring, or comment.",
+    "document": "The file is prose documentation rather than executable code.",
     "already_clear": "The package is not imported by runtime code, or an active manifest already pins a fixed version.",
     "inactive_manifest": "The file is a backup, archive, or unreferenced manifest snapshot.",
-}
-_RULE_IMPACT: dict[str, str] = {
-    "hardcoded-secret": "Anyone who reads this file or repository history can use the credential directly.",
-    "default-credential": "Callers can authenticate with a known default value until the credential is rotated.",
-    "token-in-web-storage": "Scripts running in the page origin can read the stored session token.",
-    "cors-wildcard": "Any browser origin can read responses exposed under this cross-origin policy.",
-    "jwt-verify-disabled": "Unverified tokens can be accepted without a valid cryptographic signature.",
-    "csrf-disabled": "Cross-site requests can invoke state-changing routes with ambient browser credentials.",
-    "cookie-flag-disabled": "Session cookies without Secure or HttpOnly are exposed to cleartext transport or page scripts.",
-    "weak-password-hash": "Fast hashes lower the cost of offline recovery if password digests are exposed.",
-    "weak-cipher": "Unauthenticated or deprecated ciphers expose ciphertext to tampering or recovery.",
-    "weak-token-random": "Predictable random generators let an observer guess generated tokens.",
-    "request-body-expanded": "Callers can supply model fields the route did not explicitly allow.",
-    "rate-limit-disabled": "Repeated requests can exhaust route capacity or brute-force credentials without throttling.",
-    "security-header-disabled": "Responses omit host or browser protections on routes using this setting.",
-    "dependency-unpinned": "Installs can resolve a newer untested upstream release until versions are pinned or locked.",
-    "dependency-cleartext": "Package downloads over cleartext HTTP or trusted-host flags can be modified in transit.",
-    "install-verification-disabled": "Package installs skip TLS certificate checks and accept untrusted endpoints.",
-    "ca-bundle-missing": "Installs referencing a missing CA bundle fail verification or fall back unexpectedly.",
-    "piped-download": "Remote script content executes directly in the shell without signature or hash verification.",
-    "workflow-permissions-wide": "Workflow jobs run with broader repository permissions than least privilege requires.",
-    "logging-disabled": "Disabled loggers omit audit records needed to investigate failures.",
 }
 _SPEC_CACHE: dict | None = None
 
@@ -93,6 +82,8 @@ def _report_spec() -> dict:
     except OSError:
         _SPEC_CACHE = {}
     return _SPEC_CACHE
+
+
 _STAGE_SENTENCE = {
     "completed": "finished",
     "cached": "used a cached result",
@@ -121,7 +112,7 @@ def display_prefix(repo_name: str) -> str:
 
 
 def display_id(repo_name: str, number: int) -> str:
-    """The reading-copy id, such as rho-1. The case id stays the record."""
+    """The reading-copy id, such as sam-1. The case id stays the record."""
 
     return f"{display_prefix(repo_name)}-{number}"
 
@@ -238,15 +229,15 @@ def _document(report: FinalReport) -> list[_Block]:
     product_noun = "product gap" if len(product) == 1 else "product gaps"
     blocks.extend(
         [
-        _Block("h2", "Summary"),
-        _Block("p", f"This assessment reported {len(product)} {product_noun}."),
+            _Block("h2", "Summary"),
+            _Block("p", f"This assessment reported {len(product)} {product_noun}."),
         ]
     )
     if other:
         blocks.append(
             _Block(
                 "p",
-                f"{len(other)} other open rows stay on the record and are not in that count.",
+                f"{len(other)} other open rows (test, specimen, or docs) stay on the record in the Appendix and are not in that count.",
             )
         )
     blocks.append(_Block("table", rows=_summary_rows(report.findings)))
@@ -255,39 +246,40 @@ def _document(report: FinalReport) -> list[_Block]:
     blocks.append(_Block("table", rows=_category_rows(report.findings)))
     blocks.append(_Block("h2", "Scope"))
     blocks.extend(_Block("p", sentence) for sentence in _scope_sentences(report))
-    if other:
-        blocks.append(_Block("h2", "Other open rows"))
-        blocks.append(
-            _Block(
-                "p",
-                "Test secrets, specimens, and docs stay visible. A test secret leaves the release gate after the owner confirm matches the line.",
-            )
-        )
-        blocks.append(_Block("table", rows=_role_rows(report)))
     blocks.append(_Block("h2", "Index"))
-    blocks.append(_Block("p", f"The index lists {count} {noun}."))
-    if report.findings:
-        blocks.append(_Block("table", text="index", rows=_index_rows(report)))
+    product_count = len(product)
+    idx_noun = "finding" if product_count == 1 else "findings"
+    blocks.append(_Block("p", f"The index lists {product_count} {idx_noun}."))
+    if product:
+        blocks.append(_Block("table", text="index", rows=_index_rows(report, product)))
     blocks.append(_Block("h2", "Findings"))
-    if report.findings:
+    if product:
         blocks.append(
             _Block(
                 "p",
-                "Each finding states the control, why it matters, the impact, the evidence, and the repair.",
+                "Each finding states the control, why it matters, the security risk and impact, the evidence, and the replacement code.",
             )
         )
     else:
         blocks.append(_Block("p", "This assessment reported no findings."))
     for index, finding in enumerate(report.findings, start=1):
+        if finding.role not in {"", "product"}:
+            continue
         number = finding.number or index
         blocks.extend(_finding_blocks(report.repo_name, number, finding))
-    blocks.extend(_dropped_blocks(report.dropped))
+
     blocks.append(_Block("h2", "Appendix"))
-    blocks.append(_Block("p", "The appendix records how each stage finished."))
-    for name, outcome in report.stages.items():
-        title = _STAGE_TITLES.get(name, name)
-        verb = _STAGE_SENTENCE.get(outcome, outcome)
-        blocks.append(_Block("p", f"{title} {verb}."))
+    blocks.append(_Block("p", "Stage outcomes, non-product rows, closed candidates, and file coverage rollups are recorded below."))
+    if report.stages:
+        stage_rows: list[tuple[str, ...]] = [("Stage", "Outcome")]
+        for name, outcome in report.stages.items():
+            stage_rows.append((_STAGE_TITLES.get(name, name), _STAGE_SENTENCE.get(outcome, outcome)))
+        blocks.append(_Block("table", rows=tuple(stage_rows)))
+    if other:
+        blocks.extend(_other_open_blocks(report, other))
+    blocks.extend(_dropped_blocks(report.dropped))
+    if report.coverage is not None:
+        blocks.extend(_coverage_appendix_blocks(report.coverage))
     blocks.append(_Block("h2", "Record"))
     blocks.append(_Block("p", "The record below is the summary stored with the findings."))
     blocks.append(_Block("p", report.summary))
@@ -295,35 +287,55 @@ def _document(report: FinalReport) -> list[_Block]:
 
 
 def matter(finding: Finding) -> tuple[str, str]:
-    """Why it matters, then impact. Never claims Latent on an active finding."""
+    """Why it matters, then concrete risk/impact. Never claims Latent on an active finding."""
 
     if finding.verdict == "hygiene":
         return HYGIENE_SENTENCE, "Local test or probe scope only; not exposed on a production runtime path."
     if finding.verdict == "latent":
         latent = str((_report_spec().get("verdict_sentences") or {}).get("latent") or LATENT_SENTENCE)
-        return latent, latent
+        return (
+            latent,
+            "No caller-controlled input reaches this code path in the current call graph; risk activates only if an external route or untrusted input is wired to it later.",
+        )
+
     entry = _entry_line(finding.description)
-    if entry:
-        rest = finding.description.replace(entry, "").strip()
-        why = _sentence(rest) if rest else _sentence(finding.title)
-        return why, entry
     if finding.rule_id == "dependency-vulnerable":
+        ids = finding.advisory_ids or ([finding.advisory_id] if finding.advisory_id else [])
+        adv_text = ", ".join(ids) if ids else "the upstream advisory"
         if finding.component is not None and finding.component.name:
             comp = finding.component
             pkg = f"{comp.ecosystem} {comp.name} {comp.version}".strip()
-            return (
-                f"This repository imports {pkg}, which matches the listed upstream advisories.",
-                f"Runtime code importing {comp.name} loads the affected release until the dependency pin is updated.",
+            fix_hint = (
+                f"upgraded to {comp.fixed_version}"
+                if comp.fixed_version
+                else "updated to a patched upstream release"
             )
-        return _sentence(finding.description), _sentence(finding.title)
-    if finding.rule_id in _RULE_IMPACT:
-        return _sentence(finding.description), _RULE_IMPACT[finding.rule_id]
-    if finding.origin == "deployment" or finding.rule_id.startswith("deploy-"):
+            risk_tier = {
+                "critical": "high-impact remote exploitation, code execution, or authentication/boundary bypass",
+                "high": "remote exploitation, unauthorized data access, request forgery, or severe denial of service",
+                "medium": "input-handling bypasses, information disclosure, or resource exhaustion on code paths invoking the library",
+            }.get(
+                finding.severity,
+                "known upstream defects on code paths exercising the affected functionality",
+            )
+            return (
+                f"Runtime code in this repository imports {pkg}, loading a release affected by {adv_text} without the upstream security patch.",
+                f"Callers reaching code paths that invoke {comp.name} are exposed to {risk_tier} until {comp.name} is {fix_hint}.",
+            )
         return (
-            _sentence(finding.description),
-            "Clients or network peers connecting to this endpoint encounter the missing edge or transport control.",
+            f"This manifest resolves a package version named by {adv_text}.",
+            "Runtime code loading the vulnerable package version inherits the upstream defect until the dependency pin is updated.",
         )
-    return _sentence(finding.description), _sentence(finding.title)
+
+    ctx = rule_context(finding.rule_id, verdict=finding.verdict)
+    if ctx is not None:
+        impact = f"{ctx.impact} {entry}".strip() if entry else ctx.impact
+        return ctx.why, impact
+
+    family = (finding.control_family or finding.playbook or "").replace("_", "-")
+    pb_why, pb_impact = why_it_matters(family)
+    impact = f"{pb_impact} {entry}".strip() if entry else pb_impact
+    return pb_why, impact
 
 
 def _entry_line(description: str) -> str:
@@ -334,9 +346,10 @@ def _entry_line(description: str) -> str:
 def _finding_blocks(repo_name: str, number: int, finding: Finding) -> list[_Block]:
     why, impact = matter(finding)
     shown = display_id(repo_name, number)
+    title = clean_title(finding.title) or "Finding"
     blocks = [
         _Block("id", shown),
-        _Block("field", "Title", body=_sentence(finding.title)),
+        _Block("field", "Title", body=title),
         _Block("field", "Severity", body=finding.severity),
         _Block("field", "Reference", body=f"{finding.file}:{finding.line}"),
         _Block("field", "Case", body=finding.case_id or "unassigned"),
@@ -405,15 +418,21 @@ def _repair_parts(text: str) -> tuple[str, tuple[str, ...]]:
         if stripped.startswith("```"):
             in_fence = not in_fence
             continue
-        if not stripped:
-            continue
         if in_fence:
-            code.append(line.rstrip())
+            if not stripped:
+                if code and code[-1] != "":
+                    code.append("")
+            else:
+                code.append(line.rstrip())
+            continue
+        if not stripped:
             continue
         if not _PROSE_LEAD.match(stripped) and _STRICT_CODE_LINE.match(line):
             code.append(stripped)
         else:
             prose.append(stripped)
+    while code and code[-1] == "":
+        code.pop()
     return " ".join(prose), tuple(code)
 
 
@@ -428,15 +447,20 @@ def _by_role(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
 
 
 def _review_lines(report: FinalReport) -> list[str]:
+    """Concise partial-review notice at the top of the report (counts only, never huge file dumps)."""
+
     sentences = ["This is a partial assessment. Resume with /scan resume."]
     coverage = report.coverage
     if coverage is not None and coverage.unread:
-        sentences.append("Unread paths: " + ", ".join(coverage.unread) + ".")
+        sentences.append(
+            f"{len(coverage.unread)} review paths remain unread and are listed in the Appendix."
+        )
     if coverage is not None:
         skipped = [row for row in coverage.rows if row.model_state.startswith("skipped:")]
         if skipped:
-            shown = ", ".join(f"{row.path} ({row.model_state})" for row in skipped)
-            sentences.append(f"Skipped paths: {shown}.")
+            sentences.append(
+                f"{len(skipped)} review paths were skipped and are summarized in the Appendix."
+            )
         if coverage.stop == "budget":
             sentences.append("The call budget stopped the review.")
         elif coverage.stop == "owner":
@@ -446,6 +470,36 @@ def _review_lines(report: FinalReport) -> list[str]:
         if coverage.miss == "not_started":
             sentences.append("Miss did not start.")
     return sentences
+
+
+def _other_open_blocks(report: FinalReport, other: list[Finding]) -> list[_Block]:
+    blocks: list[_Block] = [
+        _Block(
+            "p",
+            "Other open rows: test secrets, specimens, and docs stay visible on the record. "
+            "A test secret leaves the release gate after the owner confirm matches the line.",
+        )
+    ]
+    all_rows = _role_rows(report)
+    if len(other) <= _APPENDIX_ROW_CAP:
+        blocks.append(_Block("table", rows=all_rows))
+        return blocks
+    counts: dict[tuple[str, str], int] = {}
+    for item in other:
+        key = (item.role or "other", item.rule_id)
+        counts[key] = counts.get(key, 0) + 1
+    rollup = [("Role", "Rule", "Count")]
+    for (role, rule), num in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        rollup.append((role, rule, str(num)))
+    blocks.append(_Block("table", rows=tuple(rollup)))
+    blocks.append(
+        _Block(
+            "p",
+            f"Showing the first {_APPENDIX_ROW_CAP} of {len(other)} non-product rows (complete list is in findings.json).",
+        )
+    )
+    blocks.append(_Block("table", rows=all_rows[: _APPENDIX_ROW_CAP + 1]))
+    return blocks
 
 
 def _role_rows(report: FinalReport) -> tuple[tuple[str, ...], ...]:
@@ -512,6 +566,8 @@ def _opening(report: FinalReport) -> str:
 
 
 def _scope_sentences(report: FinalReport) -> list[str]:
+    """Scope counts only—file coverage rollups and unread lists live in the Appendix."""
+
     metrics = report.metrics
     language = metrics.primary_language or "unknown"
     sentences = [
@@ -530,11 +586,14 @@ def _scope_sentences(report: FinalReport) -> list[str]:
             if coverage.model_saturated:
                 sentences.append("Model coverage is saturated. Every review path was read.")
             else:
-                sentences.append("Model coverage is not saturated. At least one review path was not read.")
-        if coverage.unread:
-            sentences.append(
-                f"{len(coverage.unread)} review paths were not read: {', '.join(coverage.unread)}."
-            )
+                sentences.append(
+                    f"Model coverage is not saturated ({metrics.model_paths_read} of {metrics.model_paths} review paths read; "
+                    f"{len(coverage.unread)} unread—see Appendix)."
+                )
+    elif coverage is not None and coverage.unread:
+        sentences.append(
+            f"{len(coverage.unread)} review paths remain unread (see Appendix)."
+        )
     if report.edge_passed:
         sentences.append(
             "The deployment check passed these header controls: " + ", ".join(report.edge_passed) + "."
@@ -590,33 +649,113 @@ def _category_rows(findings: list[Finding]) -> tuple[tuple[str, ...], ...]:
     return tuple(rows)
 
 
-def _index_rows(report: FinalReport) -> tuple[tuple[str, ...], ...]:
+def _index_rows(report: FinalReport, shown_findings: list[Finding] | None = None) -> tuple[tuple[str, ...], ...]:
     cols = (_report_spec().get("index") or {}).get("columns")
     if isinstance(cols, list) and len(cols) == 5:
         header = tuple(str(col) for col in cols)
     else:
         header = ("Finding #", "Severity", "CVSS", "Rule", "Title")
     rows = [header]
-    for index, finding in enumerate(report.findings, start=1):
+    items = report.findings if shown_findings is None else shown_findings
+    for index, finding in enumerate(items, start=1):
         number = finding.number or index
         score = "-" if finding.cvss_score is None else format(finding.cvss_score, ".1f")
         rule = finding.advisory_id or finding.rule_id
-        rows.append((display_id(report.repo_name, number), finding.severity, score, rule, finding.title))
+        rows.append((display_id(report.repo_name, number), finding.severity, score, rule, clean_title(finding.title)))
     return tuple(rows)
 
 
 def _dropped_blocks(dropped: list) -> list[_Block]:
-    blocks = [_Block("h2", "Dropped"), _Block("p", f"This assessment closed {len(dropped)} candidates before they became findings.")]
+    blocks = [
+        _Block(
+            "p",
+            f"Closed candidates: {len(dropped)} candidates were evaluated and closed before becoming findings.",
+        )
+    ]
     if not dropped:
         return blocks
     grouped: dict[str, list] = {}
     for item in dropped:
         grouped.setdefault(item.reason, []).append(item)
+    table_rows: list[tuple[str, ...]] = [("Close reason", "Count", "Meaning", "Sample locations")]
     for reason in sorted(grouped):
+        items = grouped[reason]
         gloss = _DROP_SENTENCE.get(reason, "The candidate was closed for this reason.")
-        blocks.append(_Block("p", f"Closed as {reason}. {gloss}"))
-        lines = [f"{item.file}:{item.line} {item.rule_id}." for item in grouped[reason]]
-        blocks.append(_Block("p", " ".join(lines)))
+        samples = ", ".join(f"{item.file}:{item.line} ({item.rule_id})" for item in items[:3])
+        if len(items) > 3:
+            samples += f", +{len(items) - 3} more"
+        table_rows.append((reason, str(len(items)), gloss, samples))
+    blocks.append(_Block("table", rows=tuple(table_rows)))
+    return blocks
+
+
+def _coverage_appendix_blocks(coverage: CoverageLedger) -> list[_Block]:
+    blocks: list[_Block] = []
+    if coverage.rows:
+        checked = sum(1 for row in coverage.rows if row.families)
+        skipped_scope = sum(1 for row in coverage.rows if not row.families)
+        blocks.append(
+            _Block(
+                "p",
+                f"File coverage: {checked} files assessed by control detectors, {skipped_scope} outside a language pack or skipped "
+                "(complete per-file ledger is stored in findings.json and coverage.json).",
+            )
+        )
+        if len(coverage.rows) <= _INLINE_PATH_CAP:
+            small_rows: list[tuple[str, ...]] = [("File", "Language", "Detector status", "Model state")]
+            for row in coverage.rows:
+                det_state = "assessed" if row.families else (row.reason or "skipped")
+                small_rows.append((row.path, row.language or "-", det_state, row.model_state or "-"))
+            blocks.append(_Block("table", rows=tuple(small_rows)))
+        else:
+            dir_stats: dict[str, list[int]] = {}
+            for row in coverage.rows:
+                norm = row.path.replace("\\", "/")
+                top = norm.split("/", 1)[0] + "/" if "/" in norm else "(root)"
+                counts = dir_stats.setdefault(top, [0, 0, 0, 0])
+                if row.families:
+                    counts[0] += 1
+                else:
+                    counts[1] += 1
+                if row.model_state == "read":
+                    counts[2] += 1
+                elif row.model_state == "unread":
+                    counts[3] += 1
+            ordered_dirs = sorted(dir_stats.items(), key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0]))
+            rollup_rows: list[tuple[str, ...]] = [
+                ("Directory", "Assessed", "Skipped", "Model read", "Model unread")
+            ]
+            for name, counts in ordered_dirs[:_APPENDIX_DIR_CAP]:
+                rollup_rows.append((name, str(counts[0]), str(counts[1]), str(counts[2]), str(counts[3])))
+            if len(ordered_dirs) > _APPENDIX_DIR_CAP:
+                rem = ordered_dirs[_APPENDIX_DIR_CAP:]
+                sums = [sum(item[1][i] for item in rem) for i in range(4)]
+                rollup_rows.append(
+                    (f"({len(rem)} other directories)", str(sums[0]), str(sums[1]), str(sums[2]), str(sums[3]))
+                )
+            blocks.append(_Block("table", rows=tuple(rollup_rows)))
+
+    if coverage.unread:
+        if len(coverage.unread) <= _INLINE_PATH_CAP:
+            blocks.append(_Block("p", "Unread paths: " + ", ".join(coverage.unread) + "."))
+        else:
+            sample = ", ".join(coverage.unread[:_INLINE_PATH_CAP])
+            blocks.append(
+                _Block(
+                    "p",
+                    f"Unread paths ({len(coverage.unread)} total, first {_INLINE_PATH_CAP} shown): {sample}. "
+                    "The complete unread path list is in findings.json and coverage.json.",
+                )
+            )
+    skipped_model = [row for row in coverage.rows if row.model_state.startswith("skipped:")]
+    if skipped_model:
+        shown = ", ".join(f"{row.path} ({row.model_state})" for row in skipped_model[:_INLINE_PATH_CAP])
+        suffix = (
+            f" (+{len(skipped_model) - _INLINE_PATH_CAP} more in findings.json)"
+            if len(skipped_model) > _INLINE_PATH_CAP
+            else ""
+        )
+        blocks.append(_Block("p", f"Skipped paths: {shown}{suffix}."))
     return blocks
 
 

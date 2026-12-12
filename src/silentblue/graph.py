@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 from silentblue.models import ScopeResult
-from silentblue.paths import is_reparse_point, is_within
+from silentblue.paths import is_reparse_point, is_within, parse_python_ast
 
 
 class CodeGraph:
@@ -46,8 +46,10 @@ def build_graph(repo: Path, scope: ScopeResult) -> CodeGraph:
             continue
         try:
             source = path.read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(source)
-        except (OSError, SyntaxError, ValueError):
+        except OSError:
+            continue
+        tree = parse_python_ast(source, filename=item.path)
+        if tree is None:
             continue
         _Visitor(item.path, graph).visit(tree)
     return graph
