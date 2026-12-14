@@ -24,7 +24,7 @@ def test_safe_forms_stay_quiet(tmp_path):
             'redirect("/home")',
             "hashlib.sha256(password.encode())",
             "const opacity = Math.random()",
-            'res.cookie("sid", token, { httpOnly: true, secure: true })',
+            'res.cookie("sid", token, { httpOnly: true, secure: true, sameSite: "Lax" })',
             'jwt.verify(token, secret)',
             "User.create(name=name)",
         ]
@@ -73,6 +73,7 @@ def test_expanded_controls_record_the_line(tmp_path):
         "unsafe-deserialization",
         "jwt-verify-disabled",
         "cookie-flag-disabled",
+        "cookie-samesite-missing",
         "csrf-disabled",
         "request-body-expanded",
         "rate-limit-disabled",

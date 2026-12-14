@@ -15,7 +15,8 @@ from silentblue.manifests import active_requirement_files, is_inactive_manifest
 from silentblue.models import ScopeResult
 from silentblue.paths import is_reparse_point, is_within, parse_python_ast
 from silentblue.redact import redact
-from silentblue.scope import is_source_path
+from silentblue.scope import is_review_path, is_source_path
+from silentblue.submodules import expand_changed_paths, submodule_paths
 from silentblue.threat import acceptance_path, threat_status
 
 _JS_IMPORT = re.compile(
@@ -39,10 +40,11 @@ def build_review_list(
     allowed = {
         item.path.replace("\\", "/")
         for item in scope.files
-        if is_source_path(item.path)
+        if is_review_path(item.path)
         and not _skipped(item.path)
         and not is_inactive_manifest(item.path, active_reqs)
     }
+    infra_note = any(is_review_path(path) and not is_source_path(path) for path in allowed)
     model, status = threat_status(root, state_dir, None, output_dir=output_dir, cwd=cwd)
     cited: list[str] = []
     if model is not None and status == "accepted":
@@ -51,10 +53,26 @@ def build_review_list(
     if git_ok and commit:
         changed = _git_paths(root, "diff", "--name-only", commit)
         untracked = _git_paths(root, "ls-files", "--others", "--exclude-standard")
+        # A submodule pointer change is one gitlink path; expand to its source tree.
+        changed_and_subs = [
+            *changed,
+            *untracked,
+            *expand_changed_paths(root, [*changed, *untracked], allowed),
+        ]
         note = (
-            "Source files changed since the threat model was committed, plus untracked source."
+            "Source files changed since the threat model was committed, plus untracked source "
+            "and any initialized submodule trees whose gitlink changed."
         )
-        ordered = [*cited, *_keep(changed, allowed, cited), *_keep(untracked, allowed, [*cited, *changed])]
+        ordered = [
+            *cited,
+            *_keep(changed_and_subs, allowed, cited),
+        ]
+        # Keep infra paths even on incremental lists when they changed or were cited.
+        for path in sorted(allowed):
+            if not is_source_path(path) and path not in ordered and (
+                path in changed_and_subs or path in cited
+            ):
+                ordered.append(path)
     else:
         ordered = [*cited]
         for path in sorted(allowed):
@@ -64,7 +82,14 @@ def build_review_list(
             note = "The threat model file has no commit, so the list is the source tree."
         else:
             note = "Git could not be read, so the list is the source tree."
-    imported = _imports(root, ordered, allowed)
+        if submodule_paths(root):
+            note += " Declared git submodules under the root are included when initialized."
+    if infra_note:
+        note += (
+            " Dockerfiles, GitHub workflows, Terraform, and selected application config "
+            "files are included when present."
+        )
+    imported = _imports(root, ordered, {path for path in allowed if is_source_path(path)})
     for path in imported:
         if path not in ordered:
             ordered.append(path)

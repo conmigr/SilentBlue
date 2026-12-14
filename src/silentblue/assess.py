@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from silentblue.errors import UsageError
 from silentblue.evidence import (
     fixture_secret,
+    instructional_secret,
     is_document,
     literal_masks,
     live_secret,
@@ -34,7 +35,7 @@ from silentblue.rank import case_id_for
 from silentblue.roles import path_role
 from silentblue.titles import specific_title
 from silentblue.reviewlist import build_review_list, save_reply, save_review_list
-from silentblue.scope import is_source_path
+from silentblue.scope import is_review_path, is_source_path
 from silentblue.redact import redact
 from silentblue.runtime import StageContext
 
@@ -46,6 +47,9 @@ _SYSTEM = (
     "In impact, explain the missing security boundary in context and the concrete attacker risk or operational concern. "
     "In recommendation, explain why the change closes the gap and include a fenced replacement code block for those lines "
     "that keeps a real run working, passes bound parameters into execute, and never invents unset environment variables. "
+    "For C and C++ excerpts, also look for memory-safety gaps: uninitialized locals, stack buffers shorter than a "
+    "literal write/read/I2C/SPI/HAL length, and unbounded libc sinks (gets, strcpy, strcat, sprintf, scanf %s). "
+    "Category memory-safety when that playbook fits. "
     "Do not include a proof-of-concept, a payload, or steps that trigger the flaw. "
     "Return one JSON object and nothing else."
 )
@@ -66,6 +70,13 @@ _PRIORITY_WORDS = (
     "rate",
     "pickle",
     "redirect",
+    "buffer",
+    "overflow",
+    "i2c",
+    "spi",
+    "memcpy",
+    "strcpy",
+    "uninitialized",
 )
 _REVIEW = "review"
 
@@ -439,7 +450,15 @@ def _one_review(
 
 
 _CLOSE_REASONS = frozenset(
-    {"mentioned", "fixture", "document", "not_a_sink", "bound_parameter", "fixed_clause"}
+    {
+        "mentioned",
+        "fixture",
+        "instructional",
+        "document",
+        "not_a_sink",
+        "bound_parameter",
+        "fixed_clause",
+    }
 )
 
 
@@ -488,12 +507,30 @@ def _refute_open(state: RunState, ctx: StageContext, only: set[tuple[str, int, s
     return _stamped(ctx, findings, dropped, state, refute="finished")
 
 
+def _blocks_miss(finding: Finding) -> bool:
+    """True when a finding should keep the file out of the miss pass.
+
+    Secrets and hygiene rows alone should not skip authz/miss review. Latent
+    and other open product rows still mark the file dirty.
+    """
+
+    if finding.verdict == "hygiene":
+        return False
+    if finding.control_family == "secrets":
+        return False
+    return True
+
+
 def _miss_clean(state: RunState, ctx: StageContext) -> RunState:
-    """One pass over clean product files the review actually read."""
+    """One pass over product files that are still open for missed-control review."""
 
     repo = Path(state.repo)
-    dirty = {finding.file for finding in state.findings}
-    clean = [path for path in _successfully_read(state) if path_role(path) == "product" and path not in dirty]
+    blocked = {finding.file for finding in state.findings if _blocks_miss(finding)}
+    clean = [
+        path
+        for path in _successfully_read(state)
+        if path_role(path) == "product" and path not in blocked
+    ]
     if not clean:
         return state.model_copy(update={"miss_status": "finished"})
     findings = list(state.findings)
@@ -559,8 +596,12 @@ def _stamped(
 
 
 def _refutable(finding: Finding) -> bool:
-    if finding.rule_id in {"hardcoded-secret", "dependency-vulnerable"}:
+    if finding.rule_id == "dependency-vulnerable":
         return False
+    if finding.rule_id == "hardcoded-secret":
+        # Live credential shapes stay closed to the critic. Fixture/instructional
+        # assignments can be evidence-gated closed to cut secret false positives.
+        return not live_secret(finding.snippet or "")
     if path_role(finding.file) == "specimen":
         return False
     return True
@@ -574,7 +615,10 @@ def _refute_prompt(finding: Finding) -> str:
         "Return one JSON object and nothing else. "
         '{"keep": true} when the line is a real control gap. '
         '{"close": "mentioned", "span": "<text on that line>"} when an evidence close applies. '
-        "close is one of mentioned, fixture, document, not_a_sink, bound_parameter, fixed_clause. "
+        "close is one of mentioned, fixture, instructional, document, not_a_sink, "
+        "bound_parameter, fixed_clause. "
+        "Use instructional when the span is operator/CLI warning prose or a default label "
+        "such as Default_Password, not a real credential. "
         "The span must be copied from the line. "
         "Do not close a live credential. Do not include a proof-of-concept.\n"
         f"Line: {finding.snippet}"
@@ -584,10 +628,14 @@ def _refute_prompt(finding: Finding) -> str:
 def _miss_prompt(repo: Path, paths: list[str], max_bytes: int) -> str:
     excerpts = _excerpts(repo, paths, max_bytes)
     return (
-        "These product files were read and the detectors reported nothing on them. "
+        "These product files were read and still need a missed-control pass "
+        "(detectors found nothing significant, or only secrets/hygiene rows). "
         "Name a missing control the line patterns cannot see, with file, line, and a specific one-line title without a trailing period, "
         "explain the security context and concrete risk in impact, and provide an explanation plus fenced replacement code in recommendation, "
         "or return an empty observations array. "
+        "Prefer access-control gaps: a handler that loads a record by request id without comparing the caller "
+        "to the owner/tenant, missing auth middleware, or an open permitAll-style route. "
+        "Category access-control when that playbook fits. "
         "Do not use Control gap as a title. Do not include a proof-of-concept or a payload.\n"
         f"{excerpts}\n\n"
         'Return one JSON object {"observations": [{"file", "line", "category", "title", "impact", "recommendation"}]}.'
@@ -624,6 +672,12 @@ def _agrees(repo: Path, finding: Finding, reason: str, span: str) -> bool:
         return is_document(finding.file) and finding.rule_id != "hardcoded-secret"
     if reason == "fixture":
         return finding.rule_id == "hardcoded-secret" and not live_secret(raw) and fixture_secret(span)
+    if reason == "instructional":
+        return (
+            finding.rule_id == "hardcoded-secret"
+            and not live_secret(raw)
+            and instructional_secret(span)
+        )
     if reason == "mentioned":
         from silentblue.detectors import _mention_table
 
@@ -1272,7 +1326,7 @@ def _preferred_units(
 
 
 def _ranked_source(files: list[str]) -> list[str]:
-    chosen = [path for path in files if is_source_path(path)]
+    chosen = [path for path in files if is_review_path(path)]
 
     def key(path: str) -> tuple[int, str]:
         low = path.lower()

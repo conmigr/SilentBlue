@@ -13,7 +13,7 @@ from silentblue.evidence import assembled_sql_verdict
 from silentblue.models import Finding
 from silentblue.redact import redact
 
-_JS = frozenset({"javascript", "typescript", "tsx", "html"})
+_JS = frozenset({"javascript", "typescript", "tsx", "vue", "html"})
 _C = frozenset({"c", "cpp"})
 
 _SHELL_REPAIR = (

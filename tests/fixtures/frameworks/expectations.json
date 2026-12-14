@@ -1,0 +1,5 @@
+[
+  {"file": "open.py", "rules": ["framework-authz-disabled"], "note": "empty permission classes"},
+  {"file": "fillable.php", "rules": ["framework-authz-disabled"], "note": "Laravel fillable star"},
+  {"file": "safe.py", "rules": [], "note": "explicit permission class stays quiet"}
+]

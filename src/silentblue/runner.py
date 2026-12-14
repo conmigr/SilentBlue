@@ -287,9 +287,20 @@ def estimate_repo(
         languages[item.language] = languages.get(item.language, 0) + 1
     primary = sorted(languages.items(), key=lambda item: (-item[1], item[0]))[0][0]
     source_files = sum(1 for item in scope.files if is_source_path(item.path))
+    review_files = source_files
+    review_note = ""
+    if config.profile == "assess":
+        from silentblue.reviewlist import build_review_list
+
+        state_dir = resolve_state_dir(None, root)
+        review_paths, review_note = build_review_list(
+            root, scope, state_dir, cwd=cwd or Path.cwd()
+        )
+        review_files = len(review_paths)
     estimate = estimate_spend(
         profile=config.profile,
         source_files=source_files,
+        review_files=review_files,
         max_calls=config.model.max_calls,
         max_units=config.budgets.max_units,
         max_files_per_unit=config.budgets.max_files_per_unit,
@@ -313,9 +324,19 @@ def estimate_repo(
         f"workers: {config.budgets.workers}",
         f"estimated_units: {estimate.units}",
         f"source_files: {estimate.source_files}",
+        f"review_files: {estimate.review_files}",
         f"files_in_budget: {estimate.files_covered}",
         f"follow_up_calls: {estimate.follow_up_calls}",
     ]
+    if scope.submodules:
+        lines.append(f"submodules: {len(scope.submodules)}")
+    if scope.submodule_gaps:
+        lines.append(
+            "submodule_gaps: "
+            + ", ".join(f"{item.path} ({item.reason})" for item in scope.submodule_gaps[:8])
+        )
+    if review_note:
+        lines.append(f"review_list: {review_note}")
     if estimate.model_name:
         lines.append(f"model: {estimate.model_provider}/{estimate.model_name}")
     return 0, "\n".join(lines)
@@ -642,9 +663,23 @@ def _attach_cost(state: RunState, config: AppConfig) -> RunState:
     source_files = 0
     if state.scope is not None:
         source_files = sum(1 for item in state.scope.files if is_source_path(item.path))
+    review_files = len(state.review_paths) if state.review_paths else source_files
+    from silentblue.roles import path_role
+
+    from silentblue.evidence import live_secret
+
+    expected = sum(
+        1
+        for item in state.findings
+        if item.rule_id != "dependency-vulnerable"
+        and not (item.rule_id == "hardcoded-secret" and live_secret(item.snippet or ""))
+        and path_role(item.file) != "specimen"
+    )
     estimate = estimate_spend(
         profile=config.profile,
         source_files=source_files,
+        review_files=review_files,
+        expected_findings=expected if state.findings else None,
         max_calls=config.model.max_calls,
         max_units=config.budgets.max_units,
         max_files_per_unit=config.budgets.max_files_per_unit,

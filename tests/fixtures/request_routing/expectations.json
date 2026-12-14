@@ -1,0 +1,5 @@
+[
+  {"file": "ssrf_split.py", "rules": ["request-url-from-input"], "note": "multi-line SSRF"},
+  {"file": "path_split.js", "rules": ["path-from-request"], "note": "multi-line path join"},
+  {"file": "safe_config.py", "rules": [], "note": "fixed URL stays quiet"}
+]

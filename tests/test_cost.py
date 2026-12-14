@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from silentblue.cost import dollars, estimate_spend, format_usd, rate_for
+from silentblue.cost import billable_tokens, dollars, estimate_spend, format_usd, rate_for
 from silentblue.errors import UsageError
 from silentblue.model import parse_thinking, parse_usage
 
@@ -35,10 +35,11 @@ def test_detect_estimate_is_zero():
     assert format_usd(estimate.cost_usd, estimate.rate_known) == "0.0000"
 
 
-def test_assess_estimate_is_bounded_by_the_call_budget():
+def test_assess_estimate_follows_review_list_and_d6_shape():
     estimate = estimate_spend(
         profile="assess",
-        source_files=3,
+        source_files=100,
+        review_files=3,
         max_calls=40,
         max_units=20,
         max_files_per_unit=4,
@@ -46,11 +47,29 @@ def test_assess_estimate_is_bounded_by_the_call_budget():
         provider="openai",
         model_name="gpt-6.1-terra",
     )
-    assert estimate.calls == 4
-    assert estimate.follow_up_calls == 3
+    # 1 read unit + 1 miss chunk; refute density on 3 files is 0
+    assert estimate.review_files == 3
+    assert estimate.source_files == 100
     assert estimate.units == 1
+    assert estimate.calls == 2
+    assert estimate.follow_up_calls == 1
     assert estimate.cost_usd is not None
     assert estimate.cost_usd > 0
+    dense = estimate_spend(
+        profile="assess",
+        source_files=20,
+        review_files=20,
+        expected_findings=5,
+        max_calls=40,
+        max_units=20,
+        max_files_per_unit=4,
+        max_excerpt_bytes=8000,
+        provider="openai",
+        model_name="gpt-6.1-terra",
+    )
+    # 5 read + 5 miss + 5 refute + 1 second-refute = 16
+    assert dense.calls == 16
+    assert dense.follow_up_calls == 11
     capped = estimate_spend(
         profile="assess",
         source_files=8,
@@ -107,3 +126,15 @@ def test_thinking_tokens_are_read_when_the_provider_sends_them():
     anthropic = json.dumps({"usage": {"input_tokens": 5, "output_tokens": 2}}).encode()
     assert parse_thinking("anthropic", anthropic) is None
     assert parse_thinking("openai", b"{}") is None
+
+
+def test_gemini_thinking_is_added_to_billable_input():
+    assert billable_tokens(
+        provider="gemini", input_tokens=4, output_tokens=2, thinking_tokens=6
+    ) == (10, 2)
+    assert billable_tokens(
+        provider="openai", input_tokens=11, output_tokens=7, thinking_tokens=3
+    ) == (11, 7)
+    assert billable_tokens(
+        provider="openai", input_tokens=None, output_tokens=7, thinking_tokens=3
+    ) is None

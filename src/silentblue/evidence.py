@@ -49,9 +49,17 @@ _LIVE_SECRET = re.compile(
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
 )
 _FIXTURE = re.compile(
-    r"(?i)(?:^|[-_\s])(?:test|fake|dummy|example|smoke|placeholder|sample|not-?a-?real)(?:[-_\s]|$)"
+    r"(?:^|[-_\s])(?:test|fake|dummy|example|smoke|placeholder|sample|not-?a-?real)(?:[-_\s]|$)"
     r"|smoke[-_\s]?test"
-    r"|^(?:test|fake|dummy|example|smoke|password|secret|changeme)$"
+    r"|^(?:test|fake|dummy|example|smoke|password|secret|changeme|changeme!)$"
+    r"|^(?:default[_-]?pass(?:word|wd)?|your[_-]?pass(?:word|wd)?(?:[_-]?here)?|"
+    r"replace[_-]?me|password[_-]?here)$",
+    re.IGNORECASE,
+)
+_INSTRUCTIONAL = re.compile(
+    r"\b(?:warning|must\s+be|is\s+required|required|enter\s+your|set\s+the|"
+    r"please\s+enter|should\s+be|cannot|can't|do\s+not|don't)\b",
+    re.IGNORECASE,
 )
 _DOC_EXT = {".md", ".markdown", ".rst", ".txt", ".adoc"}
 
@@ -120,7 +128,25 @@ def fixture_secret(value: str) -> bool:
         return False
     if _FIXTURE.search(text):
         return True
+    if instructional_secret(text):
+        return True
     if len(text) >= 8 and len(set(text.lower())) <= 2:
+        return True
+    return False
+
+
+def instructional_secret(value: str) -> bool:
+    """True when the RHS is operator prose or a default label, not a credential."""
+
+    text = value.strip()
+    if not text or _LIVE_SECRET.search(text):
+        return False
+    if _FIXTURE.search(text):
+        return True
+    if " " in text and _INSTRUCTIONAL.search(text):
+        return True
+    # Sentence-like help text (four or more words) is not a bearer token.
+    if len(text.split()) >= 4:
         return True
     return False
 

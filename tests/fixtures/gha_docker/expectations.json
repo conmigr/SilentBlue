@@ -1,0 +1,20 @@
+[
+  {
+    "file": "Dockerfile",
+    "path": "Dockerfile",
+    "rules": ["container-runs-as-root"],
+    "note": "USER root"
+  },
+  {
+    "file": "docker-compose.yml",
+    "path": "docker-compose.yml",
+    "rules": ["container-privileged"],
+    "note": "privileged true"
+  },
+  {
+    "file": "ci.yml",
+    "path": ".github/workflows/ci.yml",
+    "rules": ["workflow-action-unpinned", "workflow-run-trigger"],
+    "note": "unpinned action and workflow_run"
+  }
+]

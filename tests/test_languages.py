@@ -24,8 +24,11 @@ def _rules(tmp_path, name: str, source: str) -> set[str]:
     ("name", "source", "rule"),
     [
         ("app.js", "const fn = new Function(code);\n", "dynamic-eval"),
+        ("Widget.vue", "const fn = new Function(code);\n", "dynamic-eval"),
         ("app.rb", 'system("ls #{name}")\n', "shell-command"),
         ("app.c", "system(cmd);\n", "shell-enabled"),
+        ("overflow.c", "uint8_t buf[4];\nmemcpy(buf, src, 32);\n", "buffer-overflow-risk"),
+        ("badstr.c", "strcpy(dst, src);\n", "unsafe-libc"),
         ("app.rs", 'Command::new("sh").arg("-c").arg(cmd);\n', "shell-enabled"),
         ("main.go", 'exec.Command("sh", "-c", cmd)\n', "shell-enabled"),
         ("App.java", 'Runtime.getRuntime().exec(cmd);\n', "shell-enabled"),

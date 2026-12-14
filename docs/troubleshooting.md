@@ -106,6 +106,8 @@ A draft lives in `scans/<repo>/security-scan/threat-model.json` outside the repo
 
 `show exclusions` lists every directory name the scan leaves out, then the ones that exist in this repository. `.claude`, `.cursor`, `.agents`, `scans`, and `backups` are on that list, along with `.git`, `node_modules`, virtualenv directories, and legacy `security-scan` / `security-remediation` folders. A file inside one of those directories is not a finding and is not sent to the model. `/exclusions` is the same command.
 
+Initialized git submodules under the repository root are walked with the tree. Paths declared in `.gitmodules` that are missing or empty show as `submodule_uninitialized` / `submodule_empty` under `/exclusions`. Silent Blue does not clone those checkouts or leave the scanned root.
+
 `/skills` lists the procedures shipped with the harness. `/skill detect` prints one procedure. The session does not run the steps by itself. `/triage` lists decisions you have already recorded. `/triage assign` names an owner. `/triage accept` stores an accepted risk outside the repository until the date you give. `/triage confirm` is only for a `hardcoded-secret` on a test path.
 
 A detect report includes a coverage ledger. Saturated means every in-scope file was checked or has a skip reason. An assess review has a second ledger. Unread paths leave model coverage unsaturated and the title Partial.

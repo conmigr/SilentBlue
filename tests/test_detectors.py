@@ -244,3 +244,27 @@ def test_browser_token_log_and_html_sinks(tmp_path):
     assert len(logged) == 1
     assert logged[0].line == 5
     assert all(finding.remediation for finding in findings)
+
+
+def test_instructional_and_quoted_secrets_close_while_live_stays(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "cli.py",
+        "\n".join(
+            [
+                'password = "Default_Password"',
+                'password = "warning: password must be set before login"',
+                'example = \'password = "not-live-value-here"\'',
+                'password = "s3cret-value"',
+                'api_key = "AKIAIOSFODNN7EXAMPLE"',
+                "if password:",
+                "    print(password)",
+                "",
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    assert secret_lines == [4, 5]
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "fixture" in reasons
+    assert "mentioned" in reasons

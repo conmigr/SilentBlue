@@ -1,0 +1,5 @@
+[
+  {"file": "pollute.js", "rules": ["prototype-pollution"], "note": "lodash merge of req.body"},
+  {"file": "proto_write.js", "rules": ["prototype-pollution"], "note": "explicit __proto__ write"},
+  {"file": "safe_assign.js", "rules": [], "note": "named field copy stays quiet"}
+]

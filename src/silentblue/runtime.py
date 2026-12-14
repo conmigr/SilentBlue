@@ -115,11 +115,19 @@ class StageContext:
                 recorded: ModelReply | None = None
                 text = reply
             else:
-                if reply.input_tokens is None or reply.output_tokens is None:
+                from silentblue.cost import billable_tokens
+
+                billed = billable_tokens(
+                    provider=self.config.model.provider,
+                    input_tokens=reply.input_tokens,
+                    output_tokens=reply.output_tokens,
+                    thinking_tokens=reply.thinking_tokens,
+                )
+                if billed is None:
                     self.usage_known = False
                 else:
-                    self.input_tokens += reply.input_tokens
-                    self.output_tokens += reply.output_tokens
+                    self.input_tokens += billed[0]
+                    self.output_tokens += billed[1]
                     self.answered_calls += 1
                 if self._blocked():
                     self.budget_exhausted = True

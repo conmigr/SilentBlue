@@ -156,6 +156,8 @@ class ScopeResult(BaseModel):
     mirror_dirs: list[str] = Field(default_factory=list)
     dir_skips: dict[str, DirSkip] = Field(default_factory=dict)
     file_skips: list[FileSkip] = Field(default_factory=list)
+    submodules: list[str] = Field(default_factory=list)
+    submodule_gaps: list[FileSkip] = Field(default_factory=list)
 
 
 class CoverageRow(BaseModel):

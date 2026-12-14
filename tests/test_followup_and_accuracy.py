@@ -782,7 +782,7 @@ def test_large_repo_report_puts_findings_first_and_rolls_up_coverage_in_appendix
         for i in range(60)
     ]
     report = FinalReport(
-        version="0.9.4",
+        version="0.9.5",
         repo_name="largerepo",
         profile="assess",
         stop_after="d9",

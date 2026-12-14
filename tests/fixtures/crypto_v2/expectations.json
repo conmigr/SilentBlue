@@ -1,0 +1,5 @@
+[
+  {"file": "compare.py", "rules": ["non-constant-time-compare"], "note": "password =="},
+  {"file": "iv.py", "rules": ["static-crypto-iv"], "note": "fixed zero IV"},
+  {"file": "safe_compare.py", "rules": [], "note": "compare_digest stays quiet"}
+]

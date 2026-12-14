@@ -1,0 +1,4 @@
+[
+  {"file": "unsafe_parser.py", "rules": ["xxe-parser-unsafe"], "note": "resolve_entities True"},
+  {"file": "safe_defused.py", "rules": [], "note": "defusedxml stays quiet"}
+]
