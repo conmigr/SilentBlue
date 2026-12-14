@@ -1,0 +1,27 @@
+[
+  {
+    "file": "uninit_long.c",
+    "rules": ["uninitialized-local"],
+    "note": "long declared without initializer then returned"
+  },
+  {
+    "file": "i2c_overflow.c",
+    "rules": ["buffer-overflow-risk"],
+    "note": "fake i2c block read length exceeds stack buffer"
+  },
+  {
+    "file": "strcpy_sink.c",
+    "rules": ["unsafe-libc"],
+    "note": "unbounded strcpy"
+  },
+  {
+    "file": "safe_bounded.c",
+    "rules": [],
+    "note": "sizeof-bounded memcpy stays quiet"
+  },
+  {
+    "file": "format.c",
+    "rules": ["format-string"],
+    "note": "printf with variable format"
+  }
+]

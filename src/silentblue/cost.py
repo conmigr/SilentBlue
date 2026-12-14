@@ -4,6 +4,10 @@ Rates are short-context public list prices, in USD per one million tokens.
 They are not an invoice. A provider can bill cached tokens, long context, or
 regional traffic at a different rate. Set both price variables to replace the
 table for the model you are calling.
+
+The pre-run allowance follows the assess shape: one call per review-list unit,
+then D6 miss/refute follow-ups, plus a small retry contingency. Prefer the
+built review list size over the raw source-file count when both are known.
 """
 
 from __future__ import annotations
@@ -15,9 +19,12 @@ from dataclasses import dataclass
 from silentblue.errors import UsageError
 
 PRICE_DATE = "2026-11-18"
-_ASSUMED_OUTPUT_TOKENS = 400
+_ASSUMED_OUTPUT_TOKENS = 600
 _CHARS_PER_TOKEN = 4
-_REVIEW_PROMPT_TOKENS = 200
+# Threat card, detector rows, symbol graph, and system text sit above the excerpt.
+_REVIEW_PROMPT_TOKENS = 900
+_FINDING_DENSITY = 4  # one expected refute candidate per N review files
+_RETRY_EVERY = 10  # one parse-retry contingency per this many read units
 
 # (provider, model) -> (input USD per 1M, output USD per 1M)
 _RATES: dict[tuple[str, str], tuple[float, float]] = {
@@ -41,6 +48,7 @@ class SpendEstimate:
     model_name: str
     price_date: str
     source_files: int = 0
+    review_files: int = 0
     units: int = 0
     files_covered: int = 0
     follow_up_calls: int = 0
@@ -91,24 +99,55 @@ def estimate_spend(
     max_excerpt_bytes: int,
     provider: str,
     model_name: str,
+    review_files: int | None = None,
+    expected_findings: int | None = None,
 ) -> SpendEstimate:
     """Bound an assess run by the call budget. Detect stays at zero.
 
-    The scan builds the real file list first. This allowance is one call per
-    read unit. When that list fits in max_calls, it adds one follow-up call
-    per source file for refute or miss, and it still stops at max_calls.
+    ``review_files`` is the model read list when known; otherwise the inventory
+    source-file count is used. Follow-ups mirror D6: miss chunks over the review
+    list, refute calls for expected open rows, a second refute slice for
+    miss-added rows, and a small retry contingency. Everything still stops at
+    ``max_calls``. ``max_units`` is reserved for callers and does not cap D3.
     """
 
-    if profile != "assess" or source_files <= 0:
-        return SpendEstimate(0, 0, 0, 0.0, True, "", "", PRICE_DATE, source_files, 0, 0)
+    del max_units  # kept in the signature for callers; D3 does not apply a unit cap
+    files = source_files if review_files is None else max(0, review_files)
+    if profile != "assess" or files <= 0:
+        return SpendEstimate(
+            0,
+            0,
+            0,
+            0.0,
+            True,
+            "",
+            "",
+            PRICE_DATE,
+            source_files,
+            files if profile == "assess" else 0,
+            0,
+            0,
+        )
     per_unit = max(1, max_files_per_unit)
-    chunks = math.ceil(source_files / per_unit)
+    chunks = math.ceil(files / per_unit)
     read_calls = min(max_calls, chunks)
-    follow_up = source_files if chunks <= max_calls else 0
-    follow_up = min(follow_up, max(0, max_calls - read_calls))
+    remaining = max(0, max_calls - read_calls)
+    retries = min(remaining, read_calls // _RETRY_EVERY)
+    remaining -= retries
+    miss = min(remaining, chunks)
+    remaining -= miss
+    findings = (
+        max(0, expected_findings)
+        if expected_findings is not None
+        else max(0, files // _FINDING_DENSITY)
+    )
+    refute = min(remaining, findings)
+    remaining -= refute
+    second = min(remaining, max(0, miss // _FINDING_DENSITY))
+    follow_up = retries + miss + refute + second
     calls = read_calls + follow_up
-    files_covered = min(source_files, read_calls * per_unit)
-    files_in_unit = min(per_unit, source_files)
+    files_covered = min(files, read_calls * per_unit)
+    files_in_unit = min(per_unit, files)
     unit_tokens = (max_excerpt_bytes * files_in_unit) // _CHARS_PER_TOKEN
     one_file = (max_excerpt_bytes // _CHARS_PER_TOKEN) + _REVIEW_PROMPT_TOKENS
     input_tokens = (unit_tokens + _REVIEW_PROMPT_TOKENS) * read_calls + one_file * follow_up
@@ -125,6 +164,7 @@ def estimate_spend(
         model_name=model_name,
         price_date=PRICE_DATE,
         source_files=source_files,
+        review_files=files,
         units=chunks,
         files_covered=files_covered,
         follow_up_calls=follow_up,
@@ -150,3 +190,25 @@ def actual_cost(
     if rate is None:
         return None, False
     return dollars(input_tokens, output_tokens, rate), True
+
+
+def billable_tokens(
+    *,
+    provider: str,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    thinking_tokens: int | None,
+) -> tuple[int, int] | None:
+    """Map provider usage into billable input/output counts.
+
+    Gemini ``thoughts_token_count`` is billed separately and added to input.
+    OpenAI/Grok reasoning tokens are already inside ``completion_tokens``.
+    """
+
+    if input_tokens is None or output_tokens is None:
+        return None
+    incoming = input_tokens
+    outgoing = output_tokens
+    if thinking_tokens and provider == "gemini":
+        incoming += thinking_tokens
+    return incoming, outgoing

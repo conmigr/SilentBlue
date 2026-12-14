@@ -12,11 +12,19 @@ import re
 from pathlib import Path
 
 from silentblue.catalog import rule_context
+from silentblue.c_memory import c_memory_findings
+from silentblue.c_memory import mention_patterns as c_memory_mentions
 from silentblue.coverage import extra_findings
 from silentblue.coverage import mention_patterns as coverage_mentions
 from silentblue.evidence import fixture_secret, is_document, literal_masks, live_secret, quote_only, sql_clusters
+from silentblue.frameworks import framework_findings
+from silentblue.frameworks import mention_patterns as framework_mentions
+from silentblue.hardening import hardening_findings
+from silentblue.hardening import mention_patterns as hardening_mentions
 from silentblue.languages import language_findings
 from silentblue.languages import mention_patterns as language_mentions
+from silentblue.request_routing import mention_patterns as routing_mentions
+from silentblue.request_routing import request_routing_findings
 from silentblue.manifests import active_requirement_files, is_inactive_manifest, is_requirement_candidate
 from silentblue.models import DroppedFinding, Finding, ScopedFile, ScopeResult
 from silentblue.supply import offline_findings
@@ -96,6 +104,7 @@ _DETECTOR_MENTIONS = {
     "html-parsed-from-string": (_HTML_ASSIGN, _HTML_WRITE),
     "token-in-web-storage": (_WEB_STORAGE, _STORED_SECRET),
     "sql-unparameterized": (_SQL_TOKEN,),
+    "hardcoded-secret": (_ASSIGNED_SECRET, _AWS, _PRIVATE_KEY, _GITHUB, _SLACK),
 }
 
 _SECRET_REMEDIATION = (
@@ -360,6 +369,12 @@ def _file_findings(path: str, language: str, text: str) -> tuple[list[Finding], 
     lines = text.splitlines()
     masks = literal_masks(text)
     document = is_document(path)
+    for finding in c_memory_findings(path, language, text):
+        source = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else finding.snippet
+        _keep(findings, dropped, finding, source, _mask_at(masks, finding.line, source), document)
+    for finding in request_routing_findings(path, text):
+        source = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else finding.snippet
+        _keep(findings, dropped, finding, source, _mask_at(masks, finding.line, source), document)
     for cluster in sql_clusters(path, text):
         if cluster.status == "closed":
             dropped.append(
@@ -395,17 +410,23 @@ def _file_findings(path: str, language: str, text: str) -> tuple[list[Finding], 
     for number, line in enumerate(lines, start=1):
         if _is_comment(line):
             continue
+        mask = _mask_at(masks, number, line)
         secret = _secret_finding(path, number, line)
         if isinstance(secret, DroppedFinding):
             dropped.append(secret)
         elif secret is not None:
-            findings.append(secret)
+            # Live shapes always stay. Non-live assignments still face document/mention gates.
+            if live_secret(line):
+                findings.append(secret)
+            else:
+                _keep(findings, dropped, secret, line, mask, document)
         if len(line) > _LONG_LINE:
             continue
-        mask = _mask_at(masks, number, line)
         for finding in (
             *_rules_for_line(path, number, line),
             *language_findings(path, number, line, language),
+            *hardening_findings(path, number, line),
+            *framework_findings(path, number, line, text),
         ):
             _keep(findings, dropped, finding, line, mask, document)
     return findings, dropped
@@ -441,7 +462,15 @@ def _mask_at(masks: list[list[bool]], number: int, line: str) -> list[bool]:
 
 def _mention_table() -> dict[str, tuple[re.Pattern[str], ...]]:
     merged: dict[str, tuple[re.Pattern[str], ...]] = {}
-    for table in (coverage_mentions(), language_mentions(), _DETECTOR_MENTIONS):
+    for table in (
+        coverage_mentions(),
+        language_mentions(),
+        c_memory_mentions(),
+        hardening_mentions(),
+        framework_mentions(),
+        routing_mentions(),
+        _DETECTOR_MENTIONS,
+    ):
         for rule_id, patterns in table.items():
             merged[rule_id] = merged.get(rule_id, ()) + patterns
     return merged

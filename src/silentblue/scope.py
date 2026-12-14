@@ -8,6 +8,7 @@ from pathlib import Path
 
 from silentblue.models import DirSkip, FileSkip, ScopedFile, ScopeConfig, ScopeResult
 from silentblue.paths import is_reparse_point, is_within
+from silentblue.submodules import classify_submodules, submodule_paths
 
 EXT_LANG: dict[str, str] = {
     ".py": "python",
@@ -29,7 +30,11 @@ EXT_LANG: dict[str, str] = {
     ".h": "c",
     ".cpp": "cpp",
     ".cc": "cpp",
+    ".cxx": "cpp",
     ".hpp": "cpp",
+    ".hxx": "cpp",
+    ".hh": "cpp",
+    ".inl": "cpp",
     ".swift": "swift",
     ".scala": "scala",
     ".yml": "yaml",
@@ -79,6 +84,35 @@ def is_source_path(relative: str) -> bool:
     suffix = relative.rsplit(".", 1)
     extension = f".{suffix[-1].lower()}" if len(suffix) == 2 else ""
     return EXT_LANG.get(extension, "") in SOURCE_LANGUAGES
+
+
+def is_review_path(relative: str) -> bool:
+    """True when assess should also read infra/config paths beyond source languages."""
+
+    if is_source_path(relative):
+        return True
+    portable = relative.replace("\\", "/")
+    name = portable.rsplit("/", 1)[-1].lower()
+    if name == "dockerfile" or name.startswith("dockerfile."):
+        return True
+    if portable.startswith(".github/workflows/") or "/.github/workflows/" in f"/{portable}/":
+        return True
+    if name.endswith((".tf", ".tf.json")):
+        return True
+    if name in {
+        "application.yml",
+        "application.yaml",
+        "application.properties",
+        "appsettings.json",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    }:
+        return True
+    if name.startswith("application-") and name.endswith((".yml", ".yaml", ".properties")):
+        return True
+    return False
 
 
 def collect_scope(
@@ -164,6 +198,11 @@ def collect_scope(
             files.append(ScopedFile(path=relative, size=size, language=language))
 
     files.sort(key=lambda item: item.path)
+    declared = submodule_paths(root)
+    ready, gaps = classify_submodules(root, declared)
+    for relative, reason in gaps:
+        bump(reason)
+        file_skips.append(FileSkip(path=relative, reason=reason))
     return ScopeResult(
         files=files,
         excluded_counts=dict(sorted(counts.items())),
@@ -174,6 +213,8 @@ def collect_scope(
             for name in sorted(skip_counts)
         },
         file_skips=sorted(file_skips, key=lambda item: item.path),
+        submodules=ready,
+        submodule_gaps=[FileSkip(path=path, reason=reason) for path, reason in gaps],
     )
 
 

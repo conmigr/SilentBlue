@@ -233,6 +233,29 @@ PLAYBOOKS: dict[str, Playbook] = {
             "Check a digest before running a download. Name workflow permissions instead of write-all."
         ),
     ),
+    "memory-safety": Playbook(
+        playbook_id="memory-safety",
+        control_family="memory-safety",
+        control=(
+            "C and C++ locals are initialized before use, stack buffers are sized for the "
+            "largest transfer, and string/scan APIs pass an explicit bound."
+        ),
+        holds_when=(
+            "Scalars are initialized at declaration or on every path before a read, "
+            "write lengths are min(sizeof(buf), requested) or otherwise <= the destination, "
+            "and gets/strcpy/strcat/sprintf/scanf %s are absent."
+        ),
+        gap_when=(
+            "A local is read before assignment, a block read or memcpy length exceeds a "
+            "fixed stack buffer (including I2C/SPI/HAL style APIs), or an unbounded libc "
+            "string/scan sink is used."
+        ),
+        remediation=(
+            "Initialize locals, pass sizeof-bounded lengths into block reads, and replace "
+            "unbounded string APIs with fgets/snprintf/width-limited scanf. Enable "
+            "-Wuninitialized and treat buffer size mismatches as build failures."
+        ),
+    ),
 }
 
 
@@ -292,6 +315,10 @@ _MATTER: dict[str, tuple[str, str]] = {
     "deployment": (
         "A deployed response that omits a browser control, or stays on cleartext, leaves the client without that protection.",
         "A browser or a network path can read or frame the response in a way the missing control was meant to prevent.",
+    ),
+    "memory-safety": (
+        "Memory that is uninitialized, or a write that runs past a fixed buffer, lets the process read or corrupt adjacent state.",
+        "An attacker or a faulty peripheral can crash the device, leak secrets from the stack, or redirect control flow.",
     ),
 }
 

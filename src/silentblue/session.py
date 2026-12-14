@@ -1004,6 +1004,9 @@ class Session:
             ("outside_root", "outside the repository"),
             ("symlink_escapes", "symlink leaving the repository"),
             ("symlink_dir", "directory symlink"),
+            ("submodule_uninitialized", "git submodule not checked out"),
+            ("submodule_empty", "git submodule empty"),
+            ("submodule_outside_root", "git submodule outside the repository"),
         )
         skipped = [
             (label, scope.excluded_counts[key])
@@ -1014,6 +1017,20 @@ class Session:
             self.writer("Other files skipped")
             for label, count in skipped:
                 self.writer(f"  {label}  {count}")
+        if scope.submodules:
+            self.writer("Initialized git submodules")
+            for path in scope.submodules[:16]:
+                self.writer(f"  {path}")
+            remaining = len(scope.submodules) - 16
+            if remaining > 0:
+                self.writer(f"  {remaining} more")
+        if scope.submodule_gaps:
+            self.writer("Git submodules missing from the tree")
+            for item in scope.submodule_gaps[:16]:
+                self.writer(f"  {item.path}  {item.reason}")
+            remaining = len(scope.submodule_gaps) - 16
+            if remaining > 0:
+                self.writer(f"  {remaining} more")
 
     def _show_model(self) -> None:
         model = load_model(self.repo, output_dir=self.output_dir, cwd=Path.cwd())

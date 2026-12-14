@@ -1,0 +1,5 @@
+[
+  {"file": "session.py", "rules": ["cookie-samesite-missing"], "note": "session cookie without SameSite"},
+  {"file": "samesite_none.js", "rules": ["cookie-flag-disabled"], "note": "SameSite=None without Secure"},
+  {"file": "safe_cookie.py", "rules": [], "note": "SameSite Lax stays quiet"}
+]

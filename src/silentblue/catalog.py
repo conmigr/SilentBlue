@@ -231,6 +231,62 @@ RULE_CATALOG: dict[str, RuleContext] = {
             "certificate to intercept API keys, bearer tokens, and confidential payloads or inject forged responses."
         ),
     ),
+    "unsafe-libc": RuleContext(
+        description=(
+            "A C/C++ call uses an unbounded string or scan API (gets, strcpy, strcat, sprintf, or scanf with %s) "
+            "that does not take the destination capacity as an enforceable bound."
+        ),
+        why=(
+            "These APIs write until a NUL or until the format consumes input, so an oversized source overflows "
+            "adjacent stack or heap memory without a size check the compiler can prove."
+        ),
+        impact=(
+            "A long input or peripheral payload can corrupt return addresses and locals, causing crashes or "
+            "reliable control-flow hijack on the device or host process."
+        ),
+    ),
+    "buffer-overflow-risk": RuleContext(
+        description=(
+            "A fixed stack buffer is paired with a write, read, memcpy, or I2C/SPI/HAL block-transfer length "
+            "that is larger than the declared array size."
+        ),
+        why=(
+            "Block-read and copy APIs trust the length argument; when it exceeds sizeof(destination) they "
+            "write past the array into neighboring stack frames."
+        ),
+        impact=(
+            "A malicious or buggy device response can smash the stack, leak adjacent secrets, or divert "
+            "execution on embedded and host C/C++ targets."
+        ),
+    ),
+    "uninitialized-local": RuleContext(
+        description=(
+            "A scalar local is declared without an initializer and is read before any assignment is visible "
+            "in the translation unit window Silent Blue examined."
+        ),
+        why=(
+            "Automatic storage holds indeterminate contents until written; reading it yields a garbage value "
+            "that later length, index, or status checks cannot trust."
+        ),
+        impact=(
+            "Uninitialized lengths, statuses, or pointers can trigger out-of-bounds access, failed security "
+            "checks that appear to pass, or non-deterministic device behavior that is hard to reproduce."
+        ),
+    ),
+    "uninitialized-local:inconclusive": RuleContext(
+        description=(
+            "A scalar local is declared without an initializer and appears to be read before assignment, "
+            "but the file window does not prove every path."
+        ),
+        why=(
+            "Cross-function initialization or macros may assign the value outside the shown lines; the row "
+            "stays unsettled until a definite initializer or assignment is cited."
+        ),
+        impact=(
+            "If the local is truly unread-before-write on a hot path, the process may act on stack garbage "
+            "and open a memory-safety failure."
+        ),
+    ),
     "debug-enabled": RuleContext(
         description=(
             "A shared application configuration file enables framework debug mode by default rather than "
@@ -369,6 +425,182 @@ RULE_CATALOG: dict[str, RuleContext] = {
         impact=(
             "Any caller can forge arbitrary JWT claims—such as admin roles, user IDs, or tenant scopes—and "
             "authenticate as any user without possessing the signing key."
+        ),
+    ),
+    "object-id-without-owner": RuleContext(
+        description=(
+            "A handler loads a database or ORM object using an identifier taken from the request "
+            "and does not show an owner, tenant, or caller comparison nearby."
+        ),
+        why=(
+            "Without an ownership check, any authenticated (or anonymous) caller who can guess or "
+            "enumerate ids can read or change another user's record (IDOR)."
+        ),
+        impact=(
+            "Attackers can access or modify other tenants' data, escalate privileges within the app, "
+            "or exfiltrate records that authorization was meant to isolate."
+        ),
+    ),
+    "framework-authz-disabled": RuleContext(
+        description=(
+            "A framework setting turns off authentication or authorization for a controller or route "
+            "(empty permission classes, permitAll, skip_before_action :authenticate, $fillable=['*'], "
+            "AllowAnonymous, and similar)."
+        ),
+        why=(
+            "These flags intentionally bypass the framework's default access gate, so route handlers "
+            "run without the usual identity or permission checks."
+        ),
+        impact=(
+            "Sensitive endpoints become reachable without login or with overly broad mass-assignment, "
+            "enabling privilege escalation and unauthorized data changes."
+        ),
+    ),
+    "non-constant-time-compare": RuleContext(
+        description=(
+            "A password, token, signature, or other secret is compared with ==, ===, or equals "
+            "instead of a constant-time comparison helper."
+        ),
+        why=(
+            "Ordinary equality short-circuits on the first differing byte, leaking timing that can "
+            "be used to recover secrets byte-by-byte over the network."
+        ),
+        impact=(
+            "Remote attackers can statistically recover session tokens, API keys, or password hashes "
+            "used in direct comparisons."
+        ),
+    ),
+    "static-crypto-iv": RuleContext(
+        description=(
+            "An encryption IV or nonce is assigned a fixed zeroed value instead of a fresh random value "
+            "per message."
+        ),
+        why=(
+            "Reused or predictable IVs break semantic security for CBC/CTR/GCM-style modes and can "
+            "leak plaintext relationships."
+        ),
+        impact=(
+            "Ciphertexts become malleable or distinguishable, enabling plaintext recovery or forgery "
+            "against stored or transmitted encrypted data."
+        ),
+    ),
+    "jwt-alg-key-mismatch": RuleContext(
+        description=(
+            "A JWT verify/decode call lists an HMAC algorithm (HS*) while also referencing public or "
+            "RSA key material on the same call."
+        ),
+        why=(
+            "Algorithm confusion attacks treat a public key as an HMAC secret when HS* is accepted, "
+            "so attackers can forge tokens with the published key."
+        ),
+        impact=(
+            "Forged JWTs can impersonate any user or service the verifier trusts until the algorithm "
+            "set is corrected."
+        ),
+    ),
+    "format-string": RuleContext(
+        description=(
+            "A printf-family call uses a non-literal format argument, so caller-controlled data can "
+            "supply conversion specifiers."
+        ),
+        why=(
+            "Format strings with %n/%s/%x let attackers write to memory or leak stack contents when "
+            "the format is not a fixed compile-time string."
+        ),
+        impact=(
+            "Exploitable format-string bugs lead to information disclosure or arbitrary memory writes "
+            "and often full process compromise."
+        ),
+    ),
+    "prototype-pollution": RuleContext(
+        description=(
+            "Untrusted request data is written into Object.prototype (via __proto__/constructor.prototype) "
+            "or deep-merged into a shared object without stripping prototype keys."
+        ),
+        why=(
+            "Polluting Object.prototype changes default property lookup for every object in the process, "
+            "so later security checks and merges inherit attacker-controlled values."
+        ),
+        impact=(
+            "Attackers can bypass authz flags, inject unexpected options into libraries, or escalate to "
+            "remote code execution when a polluted property reaches a dangerous sink."
+        ),
+    ),
+    "xxe-parser-unsafe": RuleContext(
+        description=(
+            "An XML parser is created or used with external entity / DTD resolution enabled "
+            "(or without a hardened XML stack such as defusedxml)."
+        ),
+        why=(
+            "XXE lets a document reference external files or URLs during parse, before application logic "
+            "sees the resulting tree."
+        ),
+        impact=(
+            "A crafted XML payload can read local files, hit internal HTTP services (SSRF), or exhaust "
+            "parser resources (billion laughs)."
+        ),
+    ),
+    "cookie-samesite-missing": RuleContext(
+        description=(
+            "A session cookie is set without an explicit SameSite attribute (Strict or Lax), "
+            "or uses SameSite=None without Secure."
+        ),
+        why=(
+            "Without SameSite, browsers may attach the cookie on cross-site requests, undermining CSRF "
+            "defenses that assume cookies are same-site only."
+        ),
+        impact=(
+            "Cross-site pages can trigger state-changing requests that include the victim session cookie, "
+            "enabling CSRF against authenticated endpoints."
+        ),
+    ),
+    "container-runs-as-root": RuleContext(
+        description="A Dockerfile sets USER root for the runtime process instead of a non-privileged user.",
+        why=(
+            "Containers that run as UID 0 give a breakout or RCE path the same privileges as root on many "
+            "host configurations."
+        ),
+        impact=(
+            "Compromise of the application process more readily becomes host or cluster compromise when "
+            "the container identity is root."
+        ),
+    ),
+    "container-privileged": RuleContext(
+        description="A Compose (or similar) service enables privileged: true for a container.",
+        why=(
+            "Privileged mode disables most container isolation and exposes host devices to the workload."
+        ),
+        impact=(
+            "Any code execution inside the service can remount host filesystems, load kernel modules, or "
+            "escape to the node."
+        ),
+    ),
+    "workflow-action-unpinned": RuleContext(
+        description=(
+            "A GitHub Actions workflow references a third-party Action at main, master, or HEAD instead of "
+            "a full commit SHA."
+        ),
+        why=(
+            "Mutable refs let the Action publisher (or an account takeover) change the code that runs in "
+            "your CI without a repository change you review."
+        ),
+        impact=(
+            "A malicious Action update can steal repository secrets, push trojan commits, or poison build "
+            "artifacts used in production."
+        ),
+    ),
+    "workflow-run-trigger": RuleContext(
+        description=(
+            "A workflow uses the workflow_run trigger, which can process artifacts or results produced by "
+            "other workflows."
+        ),
+        why=(
+            "workflow_run often runs with elevated secrets and can be influenced by untrusted workflow "
+            "outputs if isolation is incomplete."
+        ),
+        impact=(
+            "An attacker who can influence a prerequisite workflow may escalate into a privileged "
+            "workflow_run job and exfiltrate secrets."
         ),
     ),
     "cookie-flag-disabled": RuleContext(

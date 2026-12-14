@@ -36,6 +36,16 @@ _REACH_RULES = frozenset(
         "credential-logged",
         "template-from-string",
         "ldap-filter-assembled",
+        "request-url-from-input",
+        "path-from-request",
+        "redirect-from-request",
+        "unsafe-deserialization",
+        "prototype-pollution",
+        "xxe-parser-unsafe",
+        "object-id-without-owner",
+        "unsafe-libc",
+        "format-string",
+        "buffer-overflow-risk",
     }
 )
 _UNTRUSTED = re.compile(
@@ -183,7 +193,12 @@ def _one(
     if entry:
         return _guard(_note_entry(finding, entry), sources), None
     if scored:
-        return _mark(finding, "latent", LATENT_SENTENCE), None
+        # Latent demotion needs language-aware reach. Python AST backs that path;
+        # other languages keep the detector row unless the sink line is clearly config-only.
+        line = lines[finding.line - 1]
+        if finding.file.endswith(".py") or (_CONFIG.search(line) and not _UNTRUSTED.search(line)):
+            return _mark(finding, "latent", LATENT_SENTENCE), None
+        return _guard(finding, sources), None
     return _guard(finding, sources), None
 
 

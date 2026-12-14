@@ -1,0 +1,4 @@
+[
+  {"file": "load.py", "rules": ["object-id-without-owner"], "note": "get_object_or_404 without owner check"},
+  {"file": "owned.py", "rules": [], "note": "owner comparison nearby stays quiet"}
+]
