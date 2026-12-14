@@ -268,3 +268,28 @@ def test_instructional_and_quoted_secrets_close_while_live_stays(tmp_path):
     reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
     assert "fixture" in reasons
     assert "mentioned" in reasons
+
+
+def test_compare_and_proto_ignore_harness_noise(tmp_path):
+    findings = _scan(
+        tmp_path,
+        "harness.py",
+        "\n".join(
+            [
+                "if state.ruleset_digest != saved_digest:",
+                "    return",
+                "if entry.line_hash == digest:",
+                '    if token == "ai":',
+                "        return",
+                "if finding.case_id == token:",
+                "    return",
+                'if "__proto__" in line or "prototype" in line.lower():',
+                "    return",
+                "return password == expected",
+            ]
+        ),
+    )
+    rules = {(item.rule_id, item.line) for item in findings}
+    assert ("non-constant-time-compare", 10) in rules
+    assert not any(item.rule_id == "non-constant-time-compare" and item.line != 10 for item in findings)
+    assert not any(item.rule_id == "prototype-pollution" for item in findings)

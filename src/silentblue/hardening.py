@@ -10,7 +10,11 @@ from silentblue.redact import redact
 
 _PROTO = re.compile(
     r"""(?ix)
-    __proto__
+    (?:
+        \.\s*__proto__
+      | \[\s*['\"]__proto__['\"]\s*\]
+    )
+    \s*(?:\.\w+)?\s*=
     | constructor\s*\[\s*['\"]prototype['\"]
     | constructor\s*\.\s*prototype
     | \$\.extend\s*\(\s*true\s*,
@@ -78,8 +82,8 @@ def hardening_findings(path: str, number: int, line: str) -> list[Finding]:
     portable = path.replace("\\", "/")
     name = portable.rsplit("/", 1)[-1].lower()
 
-    if _PROTO.search(line) and (_PROTO_BODY.search(line) or "__proto__" in line or "prototype" in line.lower()):
-        # merge(...) alone is noisy; require body/taint or explicit __proto__ write
+    if _PROTO.search(line):
+        # merge(...) alone is noisy; require body/taint or an explicit prototype write
         if "__proto__" in line or "constructor" in line.lower() or _PROTO_BODY.search(line):
             hits.append(
                 _hit(

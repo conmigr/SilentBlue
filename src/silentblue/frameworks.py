@@ -46,19 +46,28 @@ _FRAMEWORK_OFF = re.compile(
 )
 _COMPARE = re.compile(
     r"""(?ix)
-    (?:password|passwd|secret|token|api[_-]?key|signature|digest|hash)
+    \b(?:password|passwd|secret|token|api[_-]?key|signature|digest|hash)\b
     \s*(?:==|!=)
     |
-    (?:==|!=)\s*(?:password|passwd|secret|token|api[_-]?key|signature|digest|hash)
+    (?:==|!=)\s*\b(?:password|passwd|secret|token|api[_-]?key|signature|digest|hash)\b
     |
-    (?:password|passwd|secret|token)\s*(?:===|!==)\s*
+    \b(?:password|passwd|secret|token)\b\s*(?:===|!==)\s*
     |
-    \.equals\s*\(\s*(?:password|passwd|secret|token)
+    \.equals\s*\(\s*(?:password|passwd|secret|token)\b
     """
 )
 _COMPARE_SAFE = re.compile(
     r"(?i)compare_digest|timingSafeEqual|MessageDigest\.isEqual|CryptographicOperations\.FixedTimeEquals|"
     r"hash_equals|hmac\.compare"
+)
+# Integrity fingerprints, display ids, and NLP token=="literal" checks are not secret compares.
+_COMPARE_NOISE = re.compile(
+    r"""(?ix)
+    \b\w*(?:_digest|_hash|_fingerprint)\b
+    | \b(?:case_id|tool_version)\b
+    | \btoken\s*(?:==|!=|===|!==)\s*['\"]
+    | ['\"][^'\"]*['\"]\s*(?:==|!=|===|!==)\s*token\b
+    """
 )
 _STATIC_IV = re.compile(
     r"""(?ix)
@@ -123,7 +132,11 @@ def framework_findings(path: str, number: int, line: str, text: str = "") -> lis
                 0.8,
             )
         )
-    if _COMPARE.search(line) and _COMPARE_SAFE.search(line) is None:
+    if (
+        _COMPARE.search(line)
+        and _COMPARE_SAFE.search(line) is None
+        and _COMPARE_NOISE.search(line) is None
+    ):
         hits.append(
             _hit(
                 path,
