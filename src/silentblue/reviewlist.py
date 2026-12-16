@@ -15,6 +15,7 @@ from silentblue.manifests import active_requirement_files, is_inactive_manifest
 from silentblue.models import ScopeResult
 from silentblue.paths import is_reparse_point, is_within, parse_python_ast
 from silentblue.redact import redact
+from silentblue.roles import path_role
 from silentblue.scope import is_review_path, is_source_path
 from silentblue.submodules import expand_changed_paths, submodule_paths
 from silentblue.threat import acceptance_path, threat_status
@@ -37,14 +38,20 @@ def build_review_list(
 
     root = repo.resolve()
     active_reqs = active_requirement_files(root, scope)
+    lang_by_path = {item.path.replace("\\", "/"): item.language for item in scope.files}
     allowed = {
         item.path.replace("\\", "/")
         for item in scope.files
-        if is_review_path(item.path)
+        if is_review_path(item.path, item.language)
         and not _skipped(item.path)
+        and path_role(item.path) not in {"vendor", "generated"}
         and not is_inactive_manifest(item.path, active_reqs)
     }
-    infra_note = any(is_review_path(path) and not is_source_path(path) for path in allowed)
+    infra_note = any(
+        is_review_path(path, lang_by_path.get(path, ""))
+        and not is_source_path(path, lang_by_path.get(path, ""))
+        for path in allowed
+    )
     model, status = threat_status(root, state_dir, None, output_dir=output_dir, cwd=cwd)
     cited: list[str] = []
     if model is not None and status == "accepted":
@@ -69,7 +76,7 @@ def build_review_list(
         ]
         # Keep infra paths even on incremental lists when they changed or were cited.
         for path in sorted(allowed):
-            if not is_source_path(path) and path not in ordered and (
+            if not is_source_path(path, lang_by_path.get(path, "")) and path not in ordered and (
                 path in changed_and_subs or path in cited
             ):
                 ordered.append(path)
@@ -89,7 +96,11 @@ def build_review_list(
             " Dockerfiles, GitHub workflows, Terraform, and selected application config "
             "files are included when present."
         )
-    imported = _imports(root, ordered, {path for path in allowed if is_source_path(path)})
+    imported = _imports(
+        root,
+        ordered,
+        {path for path in allowed if is_source_path(path, lang_by_path.get(path, ""))},
+    )
     for path in imported:
         if path not in ordered:
             ordered.append(path)

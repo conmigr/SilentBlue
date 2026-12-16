@@ -52,6 +52,7 @@ class SpendEstimate:
     units: int = 0
     files_covered: int = 0
     follow_up_calls: int = 0
+    verify_calls: int = 0
 
 
 def rate_for(provider: str, model: str) -> tuple[float, float] | None:
@@ -101,6 +102,7 @@ def estimate_spend(
     model_name: str,
     review_files: int | None = None,
     expected_findings: int | None = None,
+    verify: str = "off",
 ) -> SpendEstimate:
     """Bound an assess run by the call budget. Detect stays at zero.
 
@@ -113,7 +115,52 @@ def estimate_spend(
 
     del max_units  # kept in the signature for callers; D3 does not apply a unit cap
     files = source_files if review_files is None else max(0, review_files)
-    if profile != "assess" or files <= 0:
+    if profile != "assess":
+        if verify != "on" or files <= 0:
+            return SpendEstimate(
+                0,
+                0,
+                0,
+                0.0,
+                True,
+                "",
+                "",
+                PRICE_DATE,
+                source_files,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        est_findings = (
+            max(0, expected_findings)
+            if expected_findings is not None
+            else max(1, source_files // _FINDING_DENSITY)
+        )
+        v_calls = min(max_calls, max(1, est_findings)) if est_findings else 0
+        one_packet = (max_excerpt_bytes // _CHARS_PER_TOKEN) + _REVIEW_PROMPT_TOKENS
+        in_tok = one_packet * v_calls
+        out_tok = _ASSUMED_OUTPUT_TOKENS * v_calls
+        rate = rate_for(provider, model_name)
+        cost = dollars(in_tok, out_tok, rate) if rate is not None else None
+        return SpendEstimate(
+            calls=v_calls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=cost,
+            rate_known=rate is not None,
+            model_provider=provider,
+            model_name=model_name,
+            price_date=PRICE_DATE,
+            source_files=source_files,
+            review_files=0,
+            units=0,
+            files_covered=0,
+            follow_up_calls=0,
+            verify_calls=v_calls,
+        )
+    if files <= 0:
         return SpendEstimate(
             0,
             0,
@@ -124,7 +171,9 @@ def estimate_spend(
             "",
             PRICE_DATE,
             source_files,
-            files if profile == "assess" else 0,
+            0,
+            0,
+            0,
             0,
             0,
         )
@@ -144,6 +193,7 @@ def estimate_spend(
     refute = min(remaining, findings)
     remaining -= refute
     second = min(remaining, max(0, miss // _FINDING_DENSITY))
+    verify_calls = refute if verify in {"auto", "on"} else 0
     follow_up = retries + miss + refute + second
     calls = read_calls + follow_up
     files_covered = min(files, read_calls * per_unit)
@@ -168,6 +218,7 @@ def estimate_spend(
         units=chunks,
         files_covered=files_covered,
         follow_up_calls=follow_up,
+        verify_calls=verify_calls,
     )
 
 

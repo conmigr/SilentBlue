@@ -16,7 +16,15 @@ from silentblue.c_memory import c_memory_findings
 from silentblue.c_memory import mention_patterns as c_memory_mentions
 from silentblue.coverage import extra_findings
 from silentblue.coverage import mention_patterns as coverage_mentions
-from silentblue.evidence import fixture_secret, is_document, literal_masks, live_secret, quote_only, sql_clusters
+from silentblue.evidence import (
+    fixture_secret,
+    instructional_secret,
+    is_document,
+    literal_masks,
+    live_secret,
+    quote_only,
+    sql_clusters,
+)
 from silentblue.frameworks import framework_findings
 from silentblue.frameworks import mention_patterns as framework_mentions
 from silentblue.hardening import hardening_findings
@@ -32,8 +40,13 @@ from silentblue.paths import is_within
 from silentblue.redact import redact
 
 _PLACEHOLDER = re.compile(
-    r"(?i)^(changeme|password|secret|example|placeholder|todo|xxx+|your[-_].*|"
-    r"<.*>|\$\{.*\}|\*+)$"
+    r"(?i)^(changeme!?|password|passwd|secret|example|placeholder|todo|xxx+|your[-_].*|"
+    r"<.*>|\$\{.*\}|\{\{.*\}\}|\*+|redacted|\[redacted\]|\.\.\.|none|null|true|false|"
+    r"replace[-_]?me|not[-_]?set|empty|dummy|sample|test)$"
+)
+_CONST_KEY_NAME = re.compile(
+    r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+_(?:KEY|SECRET|TOKEN|PASSWORD|PASS|PASSWD|"
+    r"ENV|VAR|NAME|HEADER|FIELD|ID|AUTH|CREDENTIAL|CREDENTIALS|APIKEY|URI|URL|PATH)$"
 )
 _AWS = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _PRIVATE_KEY = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
@@ -50,7 +63,40 @@ _ASSIGNED_SECRET = re.compile(
 _OS_SYSTEM = re.compile(r"(?is)\bos\.system\s*\(\s*(?:f['\"]|[^)\n]*\+)")
 _SHELL_TRUE = re.compile(r"(?i)\bshell\s*=\s*True\b")
 _ASSEMBLED = re.compile(r"""f['\"]|\+\s*|\.format\s*\(""")
-_EVAL = re.compile(r"(?i)\b(?:eval|exec)\s*\(")
+_EVAL = re.compile(r"(?<![.\w])(?:eval|exec)\s*\(")
+_EVAL_LANGS = frozenset(
+    {"python", "javascript", "typescript", "tsx", "vue", "html", "ruby", "php", "shell"}
+)
+_NON_CODE_LANGS = frozenset({"json", "yaml", "toml", "xml", "css", "markdown", "dotenv"})
+_NON_CODE_EXTS = frozenset(
+    {
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".xml",
+        ".csv",
+        ".tsv",
+        ".svg",
+        ".lock",
+        ".sum",
+        ".patch",
+        ".diff",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".properties",
+        ".map",
+    }
+)
+_LOG_LINE = re.compile(
+    r"(?i)^\s*(?:[\w.]*\.)?(?:logger|logging|log|console)\.[a-z_]+\s*\(|"
+    r"^\s*(?:fmt\.(?:Print|Sprint|Fprint)\w*|log\.(?:Print|Fatal|Panic)\w*|print)\s*\("
+)
+_CRED_META_SUFFIX = re.compile(
+    r"(?i)(?:_name|_names|_key|_keys|_id|_ids|_field|_header|_len|_length|_count|"
+    r"_exists|_present|_set|_valid|_hash|_digest|_prefix|_suffix|_type|_path|_file|_url|_env)$"
+)
 _EXTERNAL = re.compile(r"(?i)\b(?:request|input|argv|params|form|query|body)\b")
 _TLS = re.compile(
     r"(?i)\bverify\s*=\s*False\b|rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0"
@@ -255,29 +301,57 @@ def _collapse(cluster: list[Finding], dropped: list[DroppedFinding]) -> Finding:
     return primary.model_copy(update={"also_at": also_at})
 
 
-def _rules_for_line(path: str, number: int, line: str) -> list[Finding]:
+_CONFIG_EXTS = frozenset(
+    {".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".conf", ".properties", ".env", ".txt", ".in", ".pip"}
+)
+
+
+def _is_non_code(path: str, language: str) -> bool:
+    if language in _NON_CODE_LANGS:
+        return True
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if "." in name:
+        ext = "." + name.rsplit(".", 1)[-1]
+        if ext in _NON_CODE_EXTS:
+            return True
+    return False
+
+
+def _is_config_or_manifest(path: str, language: str) -> bool:
+    if _is_config_name(path) or language in {"yaml", "json", "toml", "xml", "dotenv"}:
+        return True
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if "." in name and ("." + name.rsplit(".", 1)[-1]) in _CONFIG_EXTS:
+        return True
+    return False
+
+
+def _rules_for_line(path: str, number: int, line: str, language: str = "unknown") -> list[Finding]:
     hits: list[Finding] = []
     if len(line) > _LONG_LINE:
         return hits
-    hits.extend(_shell_findings(path, number, line))
-    if _EVAL.search(line) and _EXTERNAL.search(line):
-        hits.append(
-            _make(
-                path,
-                number,
-                line,
-                rule_id="dynamic-eval",
-                control_family="injection",
-                severity="high",
-                title="Dynamic code execution of external input",
-                description=(
-                    "eval or exec is invoked on a line that also references "
-                    "external input."
-                ),
-                remediation=_EVAL_REMEDIATION,
-                confidence=0.8,
+    non_code = _is_non_code(path, language)
+    is_log = _LOG_LINE.match(line) is not None
+    if not non_code and not is_log:
+        hits.extend(_shell_findings(path, number, line))
+        if (language in _EVAL_LANGS or language == "unknown") and _EVAL.search(line) and _EXTERNAL.search(line):
+            hits.append(
+                _make(
+                    path,
+                    number,
+                    line,
+                    rule_id="dynamic-eval",
+                    control_family="injection",
+                    severity="high",
+                    title="Dynamic code execution of external input",
+                    description=(
+                        "eval or exec is invoked on a line that also references "
+                        "external input."
+                    ),
+                    remediation=_EVAL_REMEDIATION,
+                    confidence=0.8,
+                )
             )
-        )
     if _TLS.search(line):
         hits.append(
             _make(
@@ -323,28 +397,29 @@ def _rules_for_line(path: str, number: int, line: str) -> list[Finding]:
                 confidence=0.85,
             )
         )
-    html = _html_finding(path, number, line)
-    if html is not None:
-        hits.append(html)
-    if _WEB_STORAGE.search(line) and _STORED_SECRET.search(line):
-        hits.append(
-            _make(
-                path,
-                number,
-                line,
-                rule_id="token-in-web-storage",
-                control_family="access-control",
-                severity="high",
-                title="Session token readable by page script",
-                description=(
-                    "A session token is stored in localStorage or sessionStorage, "
-                    "where script running on the page can read it."
-                ),
-                remediation=_STORAGE_REMEDIATION,
-                confidence=0.8,
+    if not non_code:
+        html = _html_finding(path, number, line)
+        if html is not None:
+            hits.append(html)
+        if _WEB_STORAGE.search(line) and _STORED_SECRET.search(line):
+            hits.append(
+                _make(
+                    path,
+                    number,
+                    line,
+                    rule_id="token-in-web-storage",
+                    control_family="access-control",
+                    severity="high",
+                    title="Session token readable by page script",
+                    description=(
+                        "A session token is stored in localStorage or sessionStorage, "
+                        "where script running on the page can read it."
+                    ),
+                    remediation=_STORAGE_REMEDIATION,
+                    confidence=0.8,
+                )
             )
-        )
-    if _CONSOLE.search(line) and _CRED_IDENT.search(_logged_values(line)):
+    if not non_code and _CONSOLE.search(line) and _has_logged_credential(_logged_values(line)):
         hits.append(
             _make(
                 path,
@@ -359,7 +434,8 @@ def _rules_for_line(path: str, number: int, line: str) -> list[Finding]:
                 confidence=0.75,
             )
         )
-    hits.extend(extra_findings(path, number, line))
+    if not non_code or _is_config_or_manifest(path, language):
+        hits.extend(extra_findings(path, number, line))
     return hits
 
 
@@ -369,44 +445,46 @@ def _file_findings(path: str, language: str, text: str) -> tuple[list[Finding], 
     lines = text.splitlines()
     masks = literal_masks(text)
     document = is_document(path)
-    for finding in c_memory_findings(path, language, text):
-        source = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else finding.snippet
-        _keep(findings, dropped, finding, source, _mask_at(masks, finding.line, source), document)
-    for finding in request_routing_findings(path, text):
-        source = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else finding.snippet
-        _keep(findings, dropped, finding, source, _mask_at(masks, finding.line, source), document)
-    for cluster in sql_clusters(path, text):
-        if cluster.status == "closed":
-            dropped.append(
-                DroppedFinding(
-                    rule_id="sql-unparameterized",
-                    file=path,
-                    line=cluster.line,
-                    reason=cluster.reason,
+    non_code = _is_non_code(path, language)
+    if not non_code:
+        for finding in c_memory_findings(path, language, text):
+            source = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else finding.snippet
+            _keep(findings, dropped, finding, source, _mask_at(masks, finding.line, source), document)
+        for finding in request_routing_findings(path, text):
+            source = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else finding.snippet
+            _keep(findings, dropped, finding, source, _mask_at(masks, finding.line, source), document)
+        for cluster in sql_clusters(path, text):
+            if cluster.status == "closed":
+                dropped.append(
+                    DroppedFinding(
+                        rule_id="sql-unparameterized",
+                        file=path,
+                        line=cluster.line,
+                        reason=cluster.reason,
+                    )
                 )
+                continue
+            source_line = lines[cluster.line - 1] if cluster.line <= len(lines) else ""
+            finding = _make(
+                path,
+                cluster.line,
+                source_line,
+                rule_id="sql-unparameterized",
+                control_family="injection",
+                severity="high",
+                title="SQL built by string assembly",
+                description=(
+                    "A database call builds a statement with interpolation, "
+                    "concatenation, or formatting."
+                    if cluster.status == "detector"
+                    else "A database call builds a statement, and this line does not show whether the inserted value is caller-controlled."
+                ),
+                remediation=_SQL_REMEDIATION,
+                confidence=0.7 if cluster.status == "detector" else 0.4,
+                verdict=cluster.status,
+                also_at=list(cluster.also_at),
             )
-            continue
-        source_line = lines[cluster.line - 1] if cluster.line <= len(lines) else ""
-        finding = _make(
-            path,
-            cluster.line,
-            source_line,
-            rule_id="sql-unparameterized",
-            control_family="injection",
-            severity="high",
-            title="SQL built by string assembly",
-            description=(
-                "A database call builds a statement with interpolation, "
-                "concatenation, or formatting."
-                if cluster.status == "detector"
-                else "A database call builds a statement, and this line does not show whether the inserted value is caller-controlled."
-            ),
-            remediation=_SQL_REMEDIATION,
-            confidence=0.7 if cluster.status == "detector" else 0.4,
-            verdict=cluster.status,
-            also_at=list(cluster.also_at),
-        )
-        _keep(findings, dropped, finding, source_line, _mask_at(masks, cluster.line, source_line), document)
+            _keep(findings, dropped, finding, source_line, _mask_at(masks, cluster.line, source_line), document)
     for number, line in enumerate(lines, start=1):
         if _is_comment(line):
             continue
@@ -423,10 +501,10 @@ def _file_findings(path: str, language: str, text: str) -> tuple[list[Finding], 
         if len(line) > _LONG_LINE:
             continue
         for finding in (
-            *_rules_for_line(path, number, line),
+            *_rules_for_line(path, number, line, language),
             *language_findings(path, number, line, language),
             *hardening_findings(path, number, line),
-            *framework_findings(path, number, line, text),
+            *(framework_findings(path, number, line, text) if (not non_code or _is_config_or_manifest(path, language)) else ()),
         ):
             _keep(findings, dropped, finding, line, mask, document)
     return findings, dropped
@@ -518,12 +596,19 @@ def _secret_finding(path: str, number: int, line: str) -> Finding | DroppedFindi
             return None
         return _secret_hit(path, number, line)
     value = assigned.group(2).strip()
-    if _PLACEHOLDER.fullmatch(value) or fixture_secret(value):
+    if _PLACEHOLDER.fullmatch(value) or _CONST_KEY_NAME.fullmatch(value) or fixture_secret(value):
         return DroppedFinding(
             rule_id="hardcoded-secret",
             file=path,
             line=number,
             reason="fixture",
+        )
+    if instructional_secret(value):
+        return DroppedFinding(
+            rule_id="hardcoded-secret",
+            file=path,
+            line=number,
+            reason="instructional",
         )
     return _secret_hit(path, number, line)
 
@@ -677,6 +762,17 @@ def _html_finding(path: str, number: int, line: str) -> Finding | None:
         confidence=0.7,
         verdict=verdict,
     )
+
+
+def _has_logged_credential(cleaned: str) -> bool:
+    for match in _CRED_IDENT.finditer(cleaned):
+        ident = match.group(0).rsplit(".", 1)[-1]
+        if _CRED_META_SUFFIX.search(ident):
+            continue
+        if _CONST_KEY_NAME.fullmatch(ident):
+            continue
+        return True
+    return False
 
 
 def _logged_values(line: str) -> str:

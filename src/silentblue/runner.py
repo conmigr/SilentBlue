@@ -70,6 +70,7 @@ def run_scan(
     osv: bool | None = None,
     advisory_fetch=None,
     retain_advisories: bool = False,
+    verify: str | bool | None = None,
 ) -> ScanResult:
     """Run the detect pipeline and write a report when the scope is non-empty."""
 
@@ -96,7 +97,8 @@ def run_scan(
         if resume and fresh:
             raise UsageError("--fresh and --resume cannot be used together")
         load_operator_env(root, cwd or Path.cwd())
-        config = _apply_budget_env(_prepare_model(load_config(config_path, cwd or Path.cwd(), root, profile)))
+        loaded = _apply_verify_setting(load_config(config_path, cwd or Path.cwd(), root, profile), verify)
+        config = _apply_budget_env(_prepare_model(loaded))
         profile_name = config.profile
         selected = _stages_for(stop_after)
         state_root = resolve_state_dir(state_dir, root)
@@ -144,6 +146,12 @@ def run_scan(
             previous = _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=cwd)
             if previous is not None:
                 state, kept_note = _retain_advisories(state, previous)
+        if (
+            state.scope is not None
+            and outcomes.get("d8") in {"completed", "cached"}
+            and _should_verify(config, state, outcomes)
+        ):
+            state = _run_verify_pass(state, ctx, config, root, state_root, client, output_dir, cwd)
         degraded = state.degraded
         model_calls = state.model_calls
         state = _attach_cost(state, config)
@@ -268,6 +276,7 @@ def estimate_repo(
     config_path: Path | None = None,
     cwd: Path | None = None,
     profile: str | None = None,
+    verify: str | bool | None = None,
 ) -> tuple[int, str]:
     """Print a spend-free scope preview. Model calls stay at zero."""
 
@@ -276,7 +285,8 @@ def estimate_repo(
 
     root = _require_repo(repo)
     load_operator_env(root, cwd or Path.cwd())
-    config = _apply_budget_env(_prepare_model(load_config(config_path, cwd or Path.cwd(), root, profile)))
+    loaded = _apply_verify_setting(load_config(config_path, cwd or Path.cwd(), root, profile), verify)
+    config = _apply_budget_env(_prepare_model(loaded))
     scope = collect_scope(root, config.scope, extra_exclude_dirs={config.output.dirname})
     if not scope.files:
         raise UsageError("empty scope: no files left after exclusions")
@@ -286,7 +296,7 @@ def estimate_repo(
         total += item.size
         languages[item.language] = languages.get(item.language, 0) + 1
     primary = sorted(languages.items(), key=lambda item: (-item[1], item[0]))[0][0]
-    source_files = sum(1 for item in scope.files if is_source_path(item.path))
+    source_files = sum(1 for item in scope.files if is_source_path(item.path, item.language))
     review_files = source_files
     review_note = ""
     if config.profile == "assess":
@@ -307,6 +317,7 @@ def estimate_repo(
         max_excerpt_bytes=config.budgets.max_excerpt_bytes,
         provider=config.model.provider,
         model_name=config.model.name,
+        verify=config.verify,
     )
     lines = [
         f"silentblue {__version__}",
@@ -327,6 +338,7 @@ def estimate_repo(
         f"review_files: {estimate.review_files}",
         f"files_in_budget: {estimate.files_covered}",
         f"follow_up_calls: {estimate.follow_up_calls}",
+        f"verify_calls: {estimate.verify_calls}",
     ]
     if scope.submodules:
         lines.append(f"submodules: {len(scope.submodules)}")
@@ -587,10 +599,104 @@ def _previous_report(
         return None
 
 
-def _prepare_model(config: AppConfig) -> AppConfig:
-    """Fill an empty assess credential from the environment without writing it down."""
+def _apply_verify_setting(config: AppConfig, flag: str | bool | None) -> AppConfig:
+    raw = flag
+    if raw is None:
+        env = os.environ.get("SILENTBLUE_VERIFY", "").strip().lower()
+        if env in {"off", "auto", "on", "true", "false", "1", "0"}:
+            raw = env
+    if raw is None:
+        return config
+    if isinstance(raw, bool):
+        mode = "on" if raw else "off"
+    else:
+        norm = str(raw).strip().lower()
+        if norm in {"on", "true", "1"}:
+            mode = "on"
+        elif norm in {"off", "false", "0"}:
+            mode = "off"
+        elif norm == "auto":
+            mode = "auto"
+        else:
+            raise UsageError(f"verify mode must be off, auto, or on (got {raw!r})")
+    return config.model_copy(update={"verify": mode})  # type: ignore[arg-type]
 
+
+def _should_verify(config: AppConfig, state: RunState, outcomes: dict[str, StageOutcome]) -> bool:
+    if config.verify == "off":
+        return False
+    if config.verify == "on":
+        return True
     if config.profile != "assess":
+        return False
+    return outcomes.get("d4") in {"completed", "cached"} and state.refute_status == "finished"
+
+
+def _run_verify_pass(
+    state: RunState,
+    ctx: StageContext,
+    config: AppConfig,
+    root: Path,
+    state_root: Path,
+    explicit_client: ModelClient | None,
+    output_dir: Path | None,
+    cwd: Path | None,
+) -> RunState:
+    from silentblue.assess import _threat_card
+    from silentblue.verify import verify_findings, verify_model_config
+
+    if not state.findings:
+        return state
+    v_model = verify_model_config(config.model)
+    separate = explicit_client is None and (
+        v_model.provider != config.model.provider
+        or v_model.name != config.model.name
+        or v_model.base_url != config.model.base_url
+        or ctx.client is None
+    )
+    if separate:
+        if not v_model.api_key.strip():
+            raise UsageError("verify requires SILENTBLUE_API_KEY or SILENTBLUE_VERIFY_API_KEY")
+        v_client: ModelClient = HttpModelClient(v_model)
+        v_ctx = StageContext(config.model_copy(update={"model": v_model}), v_client)
+        v_ctx.state_dir = state_root
+        v_ctx.output_dir = output_dir
+        v_ctx.cwd = cwd
+        v_ctx.on_usage = ctx.on_usage
+        v_ctx.stop_event = ctx.stop_event
+    else:
+        v_ctx = ctx
+    label = f"{v_model.provider}/{v_model.name}" if v_model.name else v_model.provider
+    threat_card = _threat_card(root, state_root, output_dir=output_dir, cwd=cwd)
+    verified, summary = verify_findings(
+        root,
+        list(state.findings),
+        v_ctx,
+        scope=state.scope,
+        threat_card=threat_card,
+        model_label=label,
+    )
+    if separate:
+        ctx.model_calls += v_ctx.model_calls
+        ctx.input_tokens += v_ctx.input_tokens
+        ctx.output_tokens += v_ctx.output_tokens
+        ctx.usage_known = ctx.usage_known and v_ctx.usage_known
+        ctx.degraded = ctx.degraded or v_ctx.degraded
+    return ctx.stamp(
+        state.model_copy(
+            update={
+                "findings": verified,
+                "verify_status": summary.status,
+                "verification_summary": summary,
+            }
+        )
+    )
+
+
+def _prepare_model(config: AppConfig) -> AppConfig:
+    """Fill an empty assess/verify credential from the environment without writing it down."""
+
+    if config.profile != "assess" and config.verify != "on":
         return config
     return config.model_copy(update={"model": configured_model(config.model)})
 
@@ -662,7 +768,7 @@ def _unique(reasons: list[str]) -> str:
 def _attach_cost(state: RunState, config: AppConfig) -> RunState:
     source_files = 0
     if state.scope is not None:
-        source_files = sum(1 for item in state.scope.files if is_source_path(item.path))
+        source_files = sum(1 for item in state.scope.files if is_source_path(item.path, item.language))
     review_files = len(state.review_paths) if state.review_paths else source_files
     from silentblue.roles import path_role
 
@@ -686,6 +792,7 @@ def _attach_cost(state: RunState, config: AppConfig) -> RunState:
         max_excerpt_bytes=config.budgets.max_excerpt_bytes,
         provider=config.model.provider,
         model_name=config.model.name,
+        verify=config.verify,
     )
     return state.model_copy(
         update={
@@ -701,10 +808,17 @@ def _attach_cost(state: RunState, config: AppConfig) -> RunState:
 
 
 def _model_client(config: AppConfig, client: ModelClient | None) -> ModelClient | None:
-    if config.profile != "assess":
+    if config.profile != "assess" and config.verify != "on":
         return None
     if client is not None:
         return client
+    if config.profile != "assess" and config.verify == "on":
+        from silentblue.verify import verify_model_config
+
+        v_model = verify_model_config(config.model)
+        if not v_model.api_key.strip():
+            raise UsageError("verify requires SILENTBLUE_API_KEY or SILENTBLUE_VERIFY_API_KEY")
+        return HttpModelClient(v_model)
     if not config.model.api_key.strip():
         raise UsageError("assess profile requires SILENTBLUE_API_KEY")
     return HttpModelClient(config.model)

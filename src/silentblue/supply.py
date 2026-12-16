@@ -419,6 +419,9 @@ _MEDIUM_WORKFLOW = "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:N"
 _MEDIUM_CSRF = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:H/A:N"
 _MEDIUM_UI = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
 _MEDIUM_NET_HIGH = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N"
+_MEDIUM_MITM = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:L/A:N"
+_MEDIUM_SUPPLY_TAMPER = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:H/A:N"
+_MEDIUM_CONTAINER_ROOT = "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:N"
 _MEDIUM_AVAIL = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H"
 _MEDIUM_LOCAL_SECRET = "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
 _MEDIUM_SESSION_UI = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"
@@ -472,9 +475,9 @@ _BY_RULE: dict[str, tuple[float, str]] = {
     "redirect-from-request": (6.1, _MEDIUM_UI),
     "header-from-request": (6.1, _MEDIUM_UI),
     "cors-wildcard": (6.1, _MEDIUM_UI),
-    "tls-verify-disabled": (5.9, _MEDIUM_NET_HIGH),
-    "install-verification-disabled": (5.9, _MEDIUM_NET_HIGH),
-    "dependency-cleartext": (5.9, _MEDIUM_NET_HIGH),
+    "tls-verify-disabled": (6.5, _MEDIUM_MITM),
+    "install-verification-disabled": (6.5, _MEDIUM_SUPPLY_TAMPER),
+    "dependency-cleartext": (6.5, _MEDIUM_SUPPLY_TAMPER),
     "weak-cipher": (5.9, _MEDIUM_NET_HIGH),
     "weak-token-random": (5.9, _MEDIUM_NET_HIGH),
     "rate-limit-disabled": (5.9, _MEDIUM_AVAIL),
@@ -482,7 +485,7 @@ _BY_RULE: dict[str, tuple[float, str]] = {
     "deploy-certificate-expiring": (5.9, _MEDIUM_NET_HIGH),
     "assessment-authentication": (5.9, _MEDIUM_NET_HIGH),
     "assessment-cryptography": (5.9, _MEDIUM_NET_HIGH),
-    "assessment-transport": (5.9, _MEDIUM_NET_HIGH),
+    "assessment-transport": (6.5, _MEDIUM_MITM),
     "assessment-resource-limits": (5.9, _MEDIUM_AVAIL),
     "credential-logged": (5.5, _MEDIUM_LOCAL_SECRET),
     "assessment-logging": (5.5, _MEDIUM_LOCAL_SECRET),
@@ -497,7 +500,7 @@ _BY_RULE: dict[str, tuple[float, str]] = {
     "cookie-flag-disabled": (5.4, _MEDIUM_SESSION_UI),
     "cookie-samesite-missing": (5.4, _MEDIUM_SESSION_UI),
     "container-privileged": (8.8, _HIGH_CHANGE),
-    "container-runs-as-root": (5.9, _MEDIUM_NET_HIGH),
+    "container-runs-as-root": (6.3, _MEDIUM_CONTAINER_ROOT),
     "workflow-action-unpinned": (6.8, _MEDIUM_WORKFLOW),
     "workflow-run-trigger": (6.8, _MEDIUM_WORKFLOW),
     "request-body-expanded": (5.4, _MEDIUM_AUTH_MOD),

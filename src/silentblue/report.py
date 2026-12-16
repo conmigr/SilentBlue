@@ -54,8 +54,18 @@ def build_report(
 
     findings = state.findings
     scope_paths = [item.path for item in state.scope.files] if state.scope is not None else []
-    findings, reach_dropped = apply_reach(Path(state.repo), findings, scope_paths, scope=state.scope)
-    dropped = [*state.dropped, *reach_dropped]
+    if not state.reach_applied:
+        findings, reach_dropped = apply_reach(Path(state.repo), findings, scope_paths, scope=state.scope)
+        dropped = [*state.dropped, *reach_dropped]
+    else:
+        pending_adv = [f for f in findings if f.rule_id == "dependency-vulnerable" and not f.role]
+        if pending_adv:
+            kept_adv, adv_dropped = apply_reach(Path(state.repo), pending_adv, scope_paths, scope=state.scope)
+            others = [f for f in findings if not (f.rule_id == "dependency-vulnerable" and not f.role)]
+            findings = [*others, *kept_adv]
+            dropped = [*state.dropped, *adv_dropped]
+        else:
+            dropped = list(state.dropped)
     if any(not finding.case_id for finding in findings):
         findings = prioritize(findings)
     findings = [_redact_finding(finding) for finding in findings]
@@ -65,8 +75,13 @@ def build_report(
         Path(state.repo), directory, scope_files, output_dir=output_dir, cwd=cwd
     )
     findings = apply_threat(findings, model, threat_state)
-    findings = [_present(finding, index) for index, finding in enumerate(findings, start=1)]
     findings = [_annotate(finding, Path(state.repo), directory) for finding in findings]
+    if any(not finding.cluster_id for finding in findings):
+        from silentblue.cluster import assign_clusters
+
+        findings = assign_clusters(findings)
+    repo_root = Path(state.repo)
+    findings = [_present(finding, index, repo=repo_root) for index, finding in enumerate(findings, start=1)]
     metrics = _metrics(state, findings)
     if len(dropped) != metrics.dropped:
         metrics = metrics.model_copy(update={"dropped": len(dropped)})
@@ -162,6 +177,7 @@ def build_report(
         stages=stages,
         metrics=metrics,
         coverage=coverage if coverage.rows or coverage.unread else None,
+        verification_summary=state.verification_summary,
         findings=findings,
         dropped=dropped,
     )
@@ -310,6 +326,30 @@ def render_sarif(report: FinalReport) -> dict:
             result["properties"]["advisoryId"] = finding.advisory_id
         if finding.component is not None:
             result["properties"]["component"] = finding.component.model_dump()
+        if finding.cluster_id:
+            result["properties"]["clusterId"] = finding.cluster_id
+        if finding.role:
+            result["properties"]["role"] = finding.role
+        if finding.verification is not None:
+            result["properties"]["verificationVerdict"] = finding.verification.verdict
+            if finding.verification.priority:
+                result["properties"]["verificationPriority"] = finding.verification.priority
+            if finding.verification.suggested_rule_id:
+                result["properties"]["suggestedRuleId"] = finding.verification.suggested_rule_id
+            if finding.verification.verdict in {
+                "false_positive_pattern",
+                "false_positive_scope",
+                "low_risk_hygiene",
+            }:
+                result["suppressions"] = [
+                    {
+                        "kind": "external",
+                        "status": "underReview",
+                        "justification": redact(
+                            f"{finding.verification.verdict}: {finding.verification.rationale}"
+                        )[:300],
+                    }
+                ]
         if finding.also_at:
             result["relatedLocations"] = [
                 _location(finding.file, line) for line in finding.also_at
@@ -412,7 +452,7 @@ def finding_lines(finding: Finding, index: int, repo_name: str = "") -> list[str
 def _annotate(finding: Finding, repo: Path, state_dir: Path) -> Finding:
     """Set the path role and whether an owner confirm still matches the line."""
 
-    role = path_role(finding.file)
+    role = finding.role or path_role(finding.file)
     status = ""
     if role == "test" and finding.rule_id == "hardcoded-secret" and finding.case_id:
         status = confirm_status(
@@ -446,7 +486,7 @@ def _pass_sentence(label: str, status: str) -> str:
     return ""
 
 
-def _present(finding: Finding, number: int) -> Finding:
+def _present(finding: Finding, number: int, *, repo: Path | None = None) -> Finding:
     """Give every finding a report number, a coherent CVSS/severity pair, and a component."""
 
     from silentblue.supply import cvss_for
@@ -508,8 +548,25 @@ def _present(finding: Finding, number: int) -> Finding:
             "component": component,
         }
     )
-    remediation = synthesize_remediation(updated)
+    context = ""
+    if repo is not None and finding.rule_id == "tls-verify-disabled":
+        context = _line_window(repo, finding.file, finding.line, radius=5)
+    remediation = synthesize_remediation(updated, context=context)
     return updated.model_copy(update={"remediation": remediation})
+
+
+def _line_window(repo: Path, relative: str, line: int, *, radius: int = 5) -> str:
+    root = repo.expanduser().resolve()
+    target = root / relative
+    if not is_within(root, target) or is_reparse_point(target) or not target.is_file():
+        return ""
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    start = max(0, line - 1 - radius)
+    end = min(len(lines), line + radius)
+    return "\n".join(lines[start:end])
 
 
 def _band_severity(score: float) -> str:
@@ -574,7 +631,7 @@ def _metrics(state: RunState, findings: list[Finding]) -> Metrics:
         primary = sorted(languages.items(), key=lambda item: (-item[1], item[0]))[0][0]
     source_files = 0
     if scope is not None:
-        source_files = sum(1 for item in scope.files if is_source_path(item.path))
+        source_files = sum(1 for item in scope.files if is_source_path(item.path, item.language))
     reviewed = set(state.reviewed_units)
     skipped = set(state.review_skips)
     files_reviewed = len(

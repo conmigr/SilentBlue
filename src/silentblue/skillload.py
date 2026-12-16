@@ -10,7 +10,7 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parent / "skills"
 _NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-TOOLS = frozenset({"estimate", "scan", "triage", "deploy", "remediate", "validate"})
+TOOLS = frozenset({"estimate", "scan", "verify", "triage", "deploy", "remediate", "validate"})
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from pathlib import Path
 
 from silentblue.models import DirSkip, FileSkip, ScopedFile, ScopeConfig, ScopeResult
@@ -45,6 +46,10 @@ EXT_LANG: dict[str, str] = {
     ".html": "html",
     ".css": "css",
     ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".ksh": "shell",
+    ".ash": "shell",
     ".ps1": "powershell",
     ".tf": "terraform",
     ".sql": "sql",
@@ -78,18 +83,20 @@ SOURCE_LANGUAGES = frozenset(
 )
 
 
-def is_source_path(relative: str) -> bool:
+def is_source_path(relative: str, language: str = "") -> bool:
     """True when the assess walk should read this inventory path."""
 
+    if language and language in SOURCE_LANGUAGES:
+        return True
     suffix = relative.rsplit(".", 1)
     extension = f".{suffix[-1].lower()}" if len(suffix) == 2 else ""
     return EXT_LANG.get(extension, "") in SOURCE_LANGUAGES
 
 
-def is_review_path(relative: str) -> bool:
+def is_review_path(relative: str, language: str = "") -> bool:
     """True when assess should also read infra/config paths beyond source languages."""
 
-    if is_source_path(relative):
+    if is_source_path(relative, language=language):
         return True
     portable = relative.replace("\\", "/")
     name = portable.rsplit("/", 1)[-1].lower()
@@ -195,6 +202,8 @@ def collect_scope(
                     file_skips.append(FileSkip(path=relative, reason="too-large"))
                 continue
             language = EXT_LANG.get(path.suffix.lower(), "unknown")
+            if language == "unknown" and not path.suffix:
+                language = _shebang_language(path)
             files.append(ScopedFile(path=relative, size=size, language=language))
 
     files.sort(key=lambda item: item.path)
@@ -263,6 +272,51 @@ def _relative(root: Path, path: Path, follow: bool = False) -> str | None:
         return target.relative_to(root).as_posix()
     except (OSError, ValueError):
         return None
+
+
+_SHEBANG = re.compile(r"^#!\s*(?:/usr/bin/env\s+(?:-\S+\s+)*)?([^\s]+)")
+_SHEBANG_MAP = {
+    "sh": "shell",
+    "bash": "shell",
+    "dash": "shell",
+    "ash": "shell",
+    "zsh": "shell",
+    "ksh": "shell",
+    "mksh": "shell",
+    "python": "python",
+    "python3": "python",
+    "python2": "python",
+    "node": "javascript",
+    "nodejs": "javascript",
+    "deno": "javascript",
+    "bun": "javascript",
+    "ruby": "ruby",
+    "php": "php",
+    "pwsh": "powershell",
+    "powershell": "powershell",
+}
+
+
+def _shebang_language(path: Path) -> str:
+    """Detect script language from a shebang line on extensionless files."""
+
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(256)
+    except OSError:
+        return "unknown"
+    if not head.startswith(b"#!") or b"\0" in head:
+        return "unknown"
+    first = head.splitlines()[0].decode("ascii", errors="ignore")
+    match = _SHEBANG.match(first)
+    if match is None:
+        return "unknown"
+    interp = match.group(1).rsplit("/", 1)[-1].lower()
+    if interp in _SHEBANG_MAP:
+        return _SHEBANG_MAP[interp]
+    if interp.startswith("python3.") or interp.startswith("python2."):
+        return "python"
+    return "unknown"
 
 
 def _glob_excluded(relative: str, patterns: list[str]) -> bool:

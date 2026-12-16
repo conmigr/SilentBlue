@@ -46,6 +46,7 @@ Scan
   /scan assess fresh    Assess from scratch, ignoring prior results. Asks first
   /scan assess osv      Assess, then query OSV. Asks first
   /scan resume          Continue an assess scan from the last finished unit
+  /verify               Second-layer verification of findings. Asks first
   /clean                Clear prior scan reports, cases, and checkpoints
   /deploy               Review deployment files. Asks first
 """
@@ -61,6 +62,7 @@ Findings
   /report               Paths of the written reports
   /exclusions           Directories left out of the scan
   /skills               Harness skills. /skill <name> shows one
+  /prompts              Prompt templates. /prompt <name> shows one
   /triage               Decisions already recorded. A scan does not ask
   /triage assign <case id> <owner>
                       Name an owner. Asks first

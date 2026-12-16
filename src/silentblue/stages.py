@@ -70,9 +70,32 @@ def run_d7(state: RunState, ctx: StageContext) -> RunState:
 
 
 def run_d8(state: RunState, ctx: StageContext) -> RunState:
-    """Rank gaps and mint case ids."""
+    """Classify reachability/roles, rank gaps, and mint case ids."""
 
-    return ctx.stamp(state.model_copy(update={"findings": prioritize(state.findings)}))
+    from silentblue.cluster import assign_clusters
+    from silentblue.reach import apply_reach
+
+    findings = state.findings
+    dropped = list(state.dropped)
+    if not state.reach_applied and state.scope is not None:
+        scope_paths = [item.path for item in state.scope.files]
+        findings, reach_dropped = apply_reach(
+            Path(state.repo),
+            findings,
+            scope_paths,
+            scope=state.scope,
+            scope_config=ctx.config.scope,
+        )
+        dropped.extend(reach_dropped)
+    return ctx.stamp(
+        state.model_copy(
+            update={
+                "findings": assign_clusters(prioritize(findings)),
+                "dropped": dropped,
+                "reach_applied": True,
+            }
+        )
+    )
 
 
 STAGE_RUNNERS = {

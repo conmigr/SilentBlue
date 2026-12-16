@@ -236,7 +236,7 @@ def test_osv_fills_cvss_and_a_failed_query_exits_1(workspace, monkeypatch):
     assert result.exit_code == 1
     assert "release gate:" in result.message
     report = json.loads((workspace["out"] / "security-scan" / "findings.json").read_text(encoding="utf-8"))
-    assert report["schema_version"] == "1.1"
+    assert report["schema_version"] == "1.2"
     assert report["advisories"] == "queried"
     vulns = [item for item in report["findings"] if item["rule_id"] == "dependency-vulnerable"]
     assert len(vulns) == 1

@@ -226,34 +226,45 @@ def _document(report: FinalReport) -> list[_Block]:
         blocks.append(_Block("h2", "Review"))
         blocks.extend(_Block("p", sentence) for sentence in _review_lines(report))
     product, other = _by_role(report.findings)
-    product_noun = "product gap" if len(product) == 1 else "product gaps"
+    dismissed = [item for item in product if _is_verified_dismissed(item)]
+    active_product = [item for item in product if not _is_verified_dismissed(item)]
+    product_noun = "product gap" if len(active_product) == 1 else "product gaps"
     blocks.extend(
         [
             _Block("h2", "Summary"),
-            _Block("p", f"This assessment reported {len(product)} {product_noun}."),
+            _Block("p", f"This assessment reported {len(active_product)} {product_noun}."),
         ]
     )
+    if dismissed:
+        blocks.append(
+            _Block(
+                "p",
+                f"{len(dismissed)} verified false-positive or low-risk hygiene rows were moved to the Appendix and are excluded from the release gate.",
+            )
+        )
     if other:
         blocks.append(
             _Block(
                 "p",
-                f"{len(other)} other open rows (test, specimen, or docs) stay on the record in the Appendix and are not in that count.",
+                f"{len(other)} other open rows (test, specimen, docs, vendor, or generated) stay on the record in the Appendix and are not in that count.",
             )
         )
     blocks.append(_Block("table", rows=_summary_rows(report.findings)))
+    if report.verification_summary is not None:
+        blocks.extend(_verification_blocks(report))
     blocks.append(_Block("h2", "Categories"))
     blocks.append(_Block("p", "The findings are grouped by control category in the table below."))
     blocks.append(_Block("table", rows=_category_rows(report.findings)))
     blocks.append(_Block("h2", "Scope"))
     blocks.extend(_Block("p", sentence) for sentence in _scope_sentences(report))
     blocks.append(_Block("h2", "Index"))
-    product_count = len(product)
+    product_count = len(active_product)
     idx_noun = "finding" if product_count == 1 else "findings"
     blocks.append(_Block("p", f"The index lists {product_count} {idx_noun}."))
-    if product:
-        blocks.append(_Block("table", text="index", rows=_index_rows(report, product)))
+    if active_product:
+        blocks.append(_Block("table", text="index", rows=_index_rows(report, active_product)))
     blocks.append(_Block("h2", "Findings"))
-    if product:
+    if active_product:
         blocks.append(
             _Block(
                 "p",
@@ -263,7 +274,7 @@ def _document(report: FinalReport) -> list[_Block]:
     else:
         blocks.append(_Block("p", "This assessment reported no findings."))
     for index, finding in enumerate(report.findings, start=1):
-        if finding.role not in {"", "product"}:
+        if finding.role not in {"", "product"} or _is_verified_dismissed(finding):
             continue
         number = finding.number or index
         blocks.extend(_finding_blocks(report.repo_name, number, finding))
@@ -275,6 +286,8 @@ def _document(report: FinalReport) -> list[_Block]:
         for name, outcome in report.stages.items():
             stage_rows.append((_STAGE_TITLES.get(name, name), _STAGE_SENTENCE.get(outcome, outcome)))
         blocks.append(_Block("table", rows=tuple(stage_rows)))
+    if dismissed:
+        blocks.extend(_dismissed_blocks(report, dismissed))
     if other:
         blocks.extend(_other_open_blocks(report, other))
     blocks.extend(_dropped_blocks(report.dropped))
@@ -359,6 +372,21 @@ def _finding_blocks(repo_name: str, number: int, finding: Finding) -> list[_Bloc
         blocks.append(_Block("field", "Playbook", body=finding.playbook))
     if finding.role:
         blocks.append(_Block("field", "Role", body=finding.role))
+    if finding.verification is not None:
+        v = finding.verification
+        parts = [v.verdict]
+        if v.priority and v.priority != "none":
+            parts.append(f"priority {v.priority}")
+        if v.suggested_rule_id and v.suggested_rule_id != finding.rule_id:
+            parts.append(f"suggested rule {v.suggested_rule_id}")
+        if v.via_cluster:
+            parts.append(f"via cluster {v.via_cluster}")
+        line_text = "; ".join(parts)
+        if v.rationale:
+            line_text += f". {v.rationale}"
+        if v.adjacent_risk:
+            line_text += f" Adjacent risk: {v.adjacent_risk}"
+        blocks.append(_Block("field", "Verification", body=line_text))
     if finding.owner_confirm == "recorded":
         blocks.append(
             _Block("field", "Owner", body="The owner confirmed this test secret. The line hash still matches.")
@@ -446,6 +474,132 @@ def _by_role(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
     return product, other
 
 
+_DISMISSED_VERIFY = frozenset({"false_positive_pattern", "false_positive_scope", "low_risk_hygiene"})
+
+
+def _is_verified_dismissed(finding: Finding) -> bool:
+    return finding.verification is not None and finding.verification.verdict in _DISMISSED_VERIFY
+
+
+def _verification_blocks(report: FinalReport) -> list[_Block]:
+    summary = report.verification_summary
+    if summary is None:
+        return []
+    blocks: list[_Block] = [
+        _Block("h2", "Verification"),
+        _Block(
+            "p",
+            f"Second-layer verification ({summary.status}): reviewed {summary.reviewed} findings "
+            f"across {summary.clusters_evaluated} clusters ({summary.bulk_triaged} bulk-triaged), "
+            f"dismissed {summary.dismissed}, escalated {summary.escalated_from_latent} from latent, "
+            f"and left {summary.needs_verification} needing verification.",
+        ),
+    ]
+    # (a) Prioritized action queue grouped by cluster.
+    prio_rank = {"P1": 0, "P2": 1, "P3": 2, "": 3, "none": 4}
+    grouped: dict[str, list[Finding]] = {}
+    for item in report.findings:
+        rec = item.verification
+        if rec is None or rec.verdict not in {
+            "confirmed_actionable",
+            "confirmed_misclassified_rule",
+            "escalated_from_latent",
+            "needs_verification",
+        }:
+            continue
+        if item.role not in {"", "product"}:
+            continue
+        key = item.cluster_id or item.case_id or f"{item.file}:{item.line}"
+        grouped.setdefault(key, []).append(item)
+    if grouped:
+        queue_rows: list[tuple[str, ...]] = [("Priority", "Verdict", "Rule", "Count", "Representative")]
+        ordered = sorted(
+            grouped.values(),
+            key=lambda members: (
+                min(prio_rank.get(m.verification.priority if m.verification else "", 3) for m in members),
+                -len(members),
+                members[0].rule_id,
+            ),
+        )
+        for members in ordered[:30]:
+            rep = members[0]
+            rec = rep.verification
+            assert rec is not None
+            rule_label = (
+                f"{rep.rule_id} -> {rec.suggested_rule_id}"
+                if rec.suggested_rule_id and rec.suggested_rule_id != rep.rule_id
+                else rep.rule_id
+            )
+            queue_rows.append(
+                (
+                    rec.priority or "P3",
+                    rec.verdict,
+                    rule_label,
+                    str(len(members)),
+                    f"{rep.file}:{rep.line}",
+                )
+            )
+        blocks.append(_Block("p", "Prioritized action queue (grouped by cluster):"))
+        blocks.append(_Block("table", rows=tuple(queue_rows)))
+    # (b) Escalated from latent.
+    escalated = [
+        item
+        for item in report.findings
+        if item.verification is not None and item.verification.verdict == "escalated_from_latent"
+    ]
+    if escalated:
+        esc_rows: list[tuple[str, ...]] = [("Rule", "Location", "Rationale")]
+        for item in escalated[:25]:
+            esc_rows.append(
+                (
+                    item.rule_id,
+                    f"{item.file}:{item.line}",
+                    (item.verification.rationale if item.verification else "")[:140],
+                )
+            )
+        blocks.append(_Block("p", "Wrongly downgraded latent findings escalated back to the release gate:"))
+        blocks.append(_Block("table", rows=tuple(esc_rows)))
+    # (c) Rule signal vs noise.
+    if summary.rule_signal:
+        sig_rows: list[tuple[str, ...]] = [("Rule", "Total", "Actionable", "Escalated", "Dismissed", "Needs check")]
+        for row in summary.rule_signal[:25]:
+            sig_rows.append(
+                (
+                    str(row.get("rule_id", "")),
+                    str(row.get("total", 0)),
+                    str(row.get("actionable", 0)),
+                    str(row.get("escalated", 0)),
+                    str(row.get("dismissed", 0)),
+                    str(row.get("needs_verification", 0)),
+                )
+            )
+        blocks.append(_Block("p", "Rule-by-rule signal vs noise:"))
+        blocks.append(_Block("table", rows=tuple(sig_rows)))
+    # (d) Recurring scanner defect hints.
+    if summary.defect_hints:
+        hint_rows: list[tuple[str, ...]] = [("Rule", "Count", "Defect hint")]
+        for row in summary.defect_hints[:15]:
+            hint_rows.append((str(row.get("rule_id", "")), str(row.get("count", 0)), str(row.get("hint", ""))))
+        blocks.append(_Block("p", "Recurring scanner defects to tune upstream:"))
+        blocks.append(_Block("table", rows=tuple(hint_rows)))
+    return blocks
+
+
+def _dismissed_blocks(report: FinalReport, dismissed: list[Finding]) -> list[_Block]:
+    rows: list[tuple[str, ...]] = [("Verdict", "Rule", "Location", "Rationale")]
+    for item in dismissed[:_APPENDIX_ROW_CAP]:
+        rec = item.verification
+        verdict = rec.verdict if rec is not None else "dismissed"
+        rationale = (rec.rationale if rec is not None else "")[:140]
+        rows.append((verdict, item.rule_id, f"{item.file}:{item.line}", rationale))
+    note = (
+        f"Verified false positives and low-risk hygiene ({len(dismissed)} total"
+        + (f"; showing first {_APPENDIX_ROW_CAP}" if len(dismissed) > _APPENDIX_ROW_CAP else "")
+        + "). These stay recorded for audit and are excluded from the release gate."
+    )
+    return [_Block("p", note), _Block("table", rows=tuple(rows))]
+
+
 def _review_lines(report: FinalReport) -> list[str]:
     """Concise partial-review notice at the top of the report (counts only, never huge file dumps)."""
 
@@ -476,7 +630,7 @@ def _other_open_blocks(report: FinalReport, other: list[Finding]) -> list[_Block
     blocks: list[_Block] = [
         _Block(
             "p",
-            "Other open rows: test secrets, specimens, and docs stay visible on the record. "
+            "Other open rows: test secrets, specimens, docs, vendor, and generated rows stay visible on the record. "
             "A test secret leaves the release gate after the owner confirm matches the line.",
         )
     ]
@@ -525,6 +679,10 @@ def _owner_action(finding: Finding) -> str:
         return "Specimen"
     if finding.role == "docs":
         return "Docs"
+    if finding.role == "vendor":
+        return "Vendor"
+    if finding.role == "generated":
+        return "Generated"
     if finding.rule_id == "hardcoded-secret" and finding.owner_confirm == "recorded":
         return "Owner confirmed"
     if finding.rule_id == "hardcoded-secret" and finding.owner_confirm == "stale":
