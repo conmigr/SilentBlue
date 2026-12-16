@@ -93,7 +93,7 @@ def test_full_scan_reports_agree_and_redact(workspace):
     assert "release gate:" in result.message
     assert result.finding_count >= 4
     findings, markdown, sarif = _artifacts(workspace["out"])
-    assert findings["schema_version"] == "1.1"
+    assert findings["schema_version"] == "1.2"
     assert findings["tool"] == "silentblue"
     assert findings["profile"] == "detect"
     assert findings["hollow"] is False

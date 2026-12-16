@@ -23,7 +23,7 @@ _INTERP_VAR = re.compile(
 )
 
 
-def synthesize_remediation(finding: Finding) -> str:
+def synthesize_remediation(finding: Finding, *, context: str = "") -> str:
     """Build concrete replacement code and an explanation of why it fixes the flaw."""
 
     body = finding.remediation.strip()
@@ -38,7 +38,7 @@ def synthesize_remediation(finding: Finding) -> str:
 
     ext = _ext(finding.file)
     snippet = finding.snippet.strip()
-    built = _build_for_rule(finding.rule_id, finding.file, finding.line, ext, snippet)
+    built = _build_for_rule(finding.rule_id, finding.file, finding.line, ext, snippet, context=context)
     if built is not None:
         prose, lang, code = built
         if code.strip():
@@ -358,6 +358,8 @@ def _build_for_rule(
     line: int,
     ext: str,
     snippet: str,
+    *,
+    context: str = "",
 ) -> tuple[str, str, str] | None:
     if rule_id in {"hardcoded-secret", "default-credential"}:
         lhs, env = _env_var_name(snippet, "APP_PASSWORD" if rule_id == "default-credential" else "API_SECRET")
@@ -500,11 +502,29 @@ def _build_for_rule(
         return why, "python", f"import json\n\ndata = json.loads({arg})"
 
     if rule_id == "tls-verify-disabled":
+        window = f"{context}\n{snippet}" if context else snippet
+        plain_http = "http://" in window.lower() and "https://" not in window.lower()
         why = (
             f"Re-enable TLS certificate and hostname verification at {file}:{line} (and pass a pinned CA bundle path "
             "if connecting to an internal PKI). Validating the server certificate chain prevents on-path attackers "
             "from impersonating the endpoint with a self-signed or mismatched certificate."
         )
+        if plain_http:
+            why = (
+                f"The call at {file}:{line} disables TLS verification against a plain http:// URL in the surrounding "
+                "context. Do not simply strip the insecure flag or flip verify=True without first switching the "
+                "endpoint to https:// (with a valid certificate or pinned CA bundle via --cacert / verify='/path/to/ca.pem'); "
+                "if the endpoint must remain cleartext during bootstrap (e.g., isolated ZTP), verify downloaded artifacts "
+                "against a pinned SHA-256 digest."
+            )
+            if ext in {"sh", "bash", "ps1", ""}:
+                cleaned = re.sub(r"\s+(?:-k|--insecure|--no-check-certificate)\b", "", snippet)
+                cleaned = re.sub(r"http://", "https://", cleaned, flags=re.IGNORECASE)
+                return why, "bash", f"# Migrate endpoint to HTTPS with a trusted CA bundle (or verify SHA-256 checksum):\n{cleaned}"
+            if "verify=False" in snippet or "verify = False" in snippet:
+                fixed_line = re.sub(r"\bverify\s*=\s*False\b", "verify='/etc/ssl/certs/ca-certificates.crt'", snippet)
+                fixed_line = re.sub(r"http://", "https://", fixed_line, flags=re.IGNORECASE)
+                return why, "python", fixed_line
         if "verify=False" in snippet or "verify = False" in snippet:
             fixed_line = re.sub(r"\bverify\s*=\s*False\b", "verify=True", snippet)
             return why, "python", fixed_line
@@ -520,7 +540,9 @@ def _build_for_rule(
             lang = "php" if ext == "php" else "c"
             fixed_line = re.sub(r"(CURLOPT_SSL_VERIFYPEER\s*,\s*)(?:false|0)", r"\g<1>true" if lang == "php" else r"\g<1>1L", snippet, flags=re.IGNORECASE)
             return why, lang, fixed_line
-        if ext in {"sh", "bash", "ps1"}:
+        if ext in {"sh", "bash", "zsh", "ksh", "ash", "ps1"} or (
+            ext == "" and re.search(r"\b(?:curl|wget)\b", snippet, re.IGNORECASE)
+        ):
             fixed_line = re.sub(r"\s+(?:-k|--insecure|--no-check-certificate)\b", "", snippet)
             return why, "bash", fixed_line
         return why, "python", "response = client.get(url, verify=True)"

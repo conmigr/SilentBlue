@@ -242,6 +242,12 @@ class Session:
         if command.startswith("/skill "):
             self._skill(command.split(None, 1)[1].strip())
             return
+        if command == "/prompts":
+            self._prompts()
+            return
+        if command.startswith("/prompt "):
+            self._prompt(command.split(None, 1)[1].strip())
+            return
         if command == "/triage":
             self._triage_list()
             return
@@ -291,6 +297,7 @@ class Session:
             "/scan assess osv",
             "/scan assess osv fresh",
             "/scan resume",
+            "/verify",
             "/clean",
             "/model draft assess",
             "/deploy",
@@ -331,6 +338,11 @@ class Session:
         if command == "/scan resume":
             self.pending = "scan-resume"
             self._print_estimate("assess")
+            self._ask("Continue? yes/no")
+            return
+        if command == "/verify":
+            self.pending = "verify"
+            self._print_verify_estimate()
             self._ask("Continue? yes/no")
             return
         if command == "/deploy":
@@ -383,6 +395,9 @@ class Session:
             return
         if pending == "deploy":
             self._deploy()
+            return
+        if pending == "verify":
+            self._verify()
 
     def _busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -883,6 +898,50 @@ class Session:
             return
         self.writer(skill.body)
 
+    def _prompts(self) -> None:
+        from silentblue.prompts import list_prompts
+
+        try:
+            items = list_prompts(repo=self.repo)
+        except SilentBlueError as exc:
+            self._error(exc)
+            return
+        for item in items:
+            self.writer(f"{item.prompt_id} ({item.stage} v{item.version})  {item.description}")
+
+    def _prompt(self, name: str) -> None:
+        from silentblue.prompts import get_prompt
+
+        try:
+            tpl = get_prompt(name, repo=self.repo)
+        except SilentBlueError as exc:
+            self._error(exc)
+            return
+        if tpl is None:
+            self.writer(f"No prompt named {name}.")
+            return
+        self.writer(tpl.source.read_text(encoding="utf-8"))
+
+    def _print_verify_estimate(self) -> None:
+        try:
+            _code, text = estimate_repo(repo=self.repo, profile="detect", verify=True)
+            self.writer(text)
+        except SilentBlueError as exc:
+            self._error(exc)
+
+    def _verify(self) -> None:
+        from silentblue.verify import run_verify
+
+        result = run_verify(
+            repo=self.repo,
+            state_dir=self.resolved_state,
+            output_dir=self.output_dir,
+            cwd=Path.cwd(),
+        )
+        self.writer(result.message)
+        if result.findings_path:
+            self._load_report()
+
     def _triage_list(self) -> None:
         from silentblue.triage import active_disposition
 
@@ -1077,19 +1136,18 @@ class Session:
             f"{finding.case_id} {finding.rule_id} {finding.file}:{finding.line} {finding.title}"
             for finding in (self.report.findings if self.report else [])
         )
-        user = (
-            "Draft a defensive threat model. Cite only files from the list. "
-            "Do not drop a finding and do not say a control holds.\n"
-            f"Files:\n{listed}\n\nFindings:\n{gaps}\n\n"
-            'Return JSON {"assumptions": ["..."], "assets": [{"name", "files", "expected_control"}]}.'
+        from silentblue.prompts import render_prompt
+
+        tm_system, user = render_prompt(
+            "threat-model-draft",
+            repo=self.repo,
+            listed=listed,
+            gaps=gaps,
         )
         provider = config.model.provider
         name = config.model.name
         try:
-            reply = client.complete(
-                "You map assets and trust boundaries for a defensive review. Return one JSON object.",
-                user,
-            )
+            reply = client.complete(tm_system, user)
         except SilentBlueError as exc:
             self.ledger.add("threat-model", None, provider, name, failure_label(exc))
             self._error(exc)

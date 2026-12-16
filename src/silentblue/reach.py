@@ -19,10 +19,42 @@ from silentblue.manifests import (
     import_roots_for,
     is_inactive_manifest,
 )
-from silentblue.models import DroppedFinding, Finding, ScopeResult
+from silentblue.models import DroppedFinding, Finding, ScopeConfig, ScopeResult
 from silentblue.paths import is_reparse_point, is_within, parse_python_ast
-from silentblue.roles import path_role
+from silentblue.roles import classify_role, load_gitattributes, path_role, read_header
 
+_POSTURE_RULES = frozenset(
+    {
+        "tls-verify-disabled",
+        "debug-enabled",
+        "cors-wildcard",
+        "cookie-flag-disabled",
+        "cookie-samesite-missing",
+        "csrf-disabled",
+        "jwt-verify-disabled",
+        "jwt-alg-key-mismatch",
+        "weak-password-hash",
+        "weak-cipher",
+        "weak-token-random",
+        "static-crypto-iv",
+        "non-constant-time-compare",
+        "rate-limit-disabled",
+        "container-runs-as-root",
+        "container-privileged",
+        "framework-authz-disabled",
+        "workflow-permissions-wide",
+        "workflow-action-unpinned",
+        "workflow-run-trigger",
+        "install-verification-disabled",
+        "dependency-cleartext",
+        "uninitialized-local",
+        "credential-logged",
+        "token-in-web-storage",
+        "ca-bundle-missing",
+        "hardcoded-secret",
+        "default-credential",
+    }
+)
 _REACH_RULES = frozenset(
     {
         "sql-unparameterized",
@@ -30,18 +62,13 @@ _REACH_RULES = frozenset(
         "shell-command",
         "shell-enabled",
         "dynamic-eval",
-        "tls-verify-disabled",
         "html-parsed-from-string",
-        "debug-enabled",
-        "credential-logged",
         "template-from-string",
         "ldap-filter-assembled",
         "request-url-from-input",
         "path-from-request",
         "redirect-from-request",
         "unsafe-deserialization",
-        "prototype-pollution",
-        "xxe-parser-unsafe",
         "object-id-without-owner",
         "unsafe-libc",
         "format-string",
@@ -51,7 +78,11 @@ _REACH_RULES = frozenset(
 _UNTRUSTED = re.compile(
     r"(?i)\b(?:request|req\.(?:query|body|params|headers)|input\s*\(|sys\.argv|argv|params|form|query|body|payload|user_input|args\.get)\b"
 )
-_CONFIG = re.compile(r"(?i)\b(?:os\.environ|getenv|config|settings)\b")
+_CONFIG = re.compile(
+    r"(?i)(?:\bos\.environ\b|\bos\.getenv\b|\bprocess\.env\b|\bos\.Getenv\b"
+    r"|\bviper\.Get\w*\b|\bENV\[|\bSystem\.getenv\b|\bgetenv\s*\("
+    r"|\b(?:config|settings)\.(?:get|load|read|[A-Z_]{2,})\b)"
+)
 _NAME = re.compile(r"(?i)(?:\+\s*([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}|%\s*\(?([A-Za-z_]\w*))")
 _PROBE_PARTS = frozenset({"probes", "probe", "fixtures", "fixture"})
 _PROBE_NAME = re.compile(r"(?i)^(?:probe|manual)_")
@@ -118,6 +149,18 @@ _BOUND_CALL = re.compile(r"(?i)\b(?:execute|executemany|query)\s*\([^)\n]*,[^)\n
 def product_gap(finding: Finding) -> bool:
     """A product row that is still a network finding."""
 
+    if finding.verification is not None:
+        if finding.verification.verdict in {
+            "false_positive_pattern",
+            "false_positive_scope",
+            "low_risk_hygiene",
+        }:
+            return False
+        if finding.verification.actual_role and finding.verification.actual_role not in {"", "product"}:
+            return False
+        if finding.verification.verdict == "escalated_from_latent":
+            role = finding.role or path_role(finding.file)
+            return role in {"", "product"}
     role = finding.role or path_role(finding.file)
     if role not in {"", "product"}:
         return False
@@ -129,18 +172,43 @@ def apply_reach(
     findings: list[Finding],
     files: list[str],
     scope: ScopeResult | None = None,
+    scope_config: ScopeConfig | None = None,
 ) -> tuple[list[Finding], list[DroppedFinding]]:
     """Classify open rows. Already-clear and inactive-manifest rows move to the dropped list."""
 
     root = repo.expanduser().resolve()
     active_reqs = active_requirement_files(root, scope) if scope is not None else None
-    sources = _sources(root, files)
+    py_paths = _python_paths(files, scope)
+    sources = _sources(root, files, py_paths=py_paths)
     ops_text = _ops_sources(root, files)
-    calls = _calls(sources)
+    calls = _calls(sources, py_paths=py_paths)
+    gitattrs = load_gitattributes(root)
+    role_cache: dict[str, str] = {}
+
+    def role_for(relative: str) -> str:
+        cached = role_cache.get(relative)
+        if cached is not None:
+            return cached
+        text = sources.get(relative)
+        if text is None:
+            text = read_header(root, relative)
+        resolved = classify_role(relative, text=text, gitattributes=gitattrs, config=scope_config)
+        role_cache[relative] = resolved
+        return resolved
+
     kept: list[Finding] = []
     dropped: list[DroppedFinding] = []
     for finding in findings:
-        revised, gone = _one(root, finding, sources, ops_text, calls, active_reqs)
+        revised, gone = _one(
+            root,
+            finding,
+            sources,
+            ops_text,
+            calls,
+            active_reqs,
+            role_for,
+            py_paths=py_paths,
+        )
         if gone is not None:
             dropped.append(gone)
             continue
@@ -153,8 +221,11 @@ def _one(
     finding: Finding,
     sources: dict[str, str],
     ops_text: str,
-    calls: dict[str, list[tuple[str, list[str]]]],
+    calls: dict[str, list[tuple[str, list[str], dict[str, str]]]],
     active_reqs: set[str] | None,
+    role_for,
+    *,
+    py_paths: set[str],
 ) -> tuple[Finding, DroppedFinding | None]:
     if finding.verdict == "already_clear":
         return finding, _drop(finding)
@@ -166,39 +237,39 @@ def _one(
             reason="inactive_manifest",
         )
     package = finding.component.name if finding.component is not None else ""
+    role = role_for(finding.file)
+    if finding.role != role:
+        finding = finding.model_copy(update={"role": role})
     if finding.rule_id == "dependency-vulnerable" and package and package != finding.file:
         if not _imported(sources, package, ops_text=ops_text):
             return finding, _drop(finding)
         return _guard(finding, sources), None
     if finding.rule_id == "hardcoded-secret":
         return _guard(finding, sources), None
-    role = path_role(finding.file)
     if role == "test" or _probe(finding.file):
         found = _control_elsewhere(finding.rule_id, sources, finding.file)
         return _mark(finding, "hygiene", HYGIENE_SENTENCE, production=found), None
+    if role in {"vendor", "generated", "specimen"}:
+        return _guard(finding, sources), None
     if role == "docs" and finding.origin != "assessment":
+        return _guard(finding, sources), None
+    if finding.rule_id in _POSTURE_RULES:
         return _guard(finding, sources), None
     text = sources.get(finding.file)
     if text is None:
         text = _read(repo, finding.file)
     scored = finding.origin == "assessment" or finding.rule_id in _REACH_RULES
     if text is None:
-        if scored:
-            return _mark(finding, "latent", LATENT_SENTENCE), None
         return _guard(finding, sources), None
     lines = text.splitlines()
     if finding.line < 1 or finding.line > len(lines):
         return _guard(finding, sources), None
-    entry = _entry(text, finding.line, calls, origin=finding.origin, filename=finding.file)
+    is_python = finding.file.endswith(".py") or finding.file in py_paths
+    entry = _entry(text, finding.line, calls, origin=finding.origin, filename=finding.file, is_python=is_python)
     if entry:
         return _guard(_note_entry(finding, entry), sources), None
-    if scored:
-        # Latent demotion needs language-aware reach. Python AST backs that path;
-        # other languages keep the detector row unless the sink line is clearly config-only.
-        line = lines[finding.line - 1]
-        if finding.file.endswith(".py") or (_CONFIG.search(line) and not _UNTRUSTED.search(line)):
-            return _mark(finding, "latent", LATENT_SENTENCE), None
-        return _guard(finding, sources), None
+    if scored and is_python:
+        return _mark(finding, "latent", LATENT_SENTENCE), None
     return _guard(finding, sources), None
 
 
@@ -244,6 +315,13 @@ def _unsafe_edit(remediation: str, file_text: str, repo_text: str, snippet: str)
                 return True
     host = _LOCAL_HOST.search(file_text) or _LOCAL_HOST.search(snippet)
     if host and _TLS_FLIP.search(body) and not _TLS_FLIP.search(file_text) and not _TLS_FLIP.search(snippet):
+        return True
+    if (
+        "http://" in snippet.lower()
+        and "https://" not in snippet.lower()
+        and _TLS_FLIP.search(body)
+        and "https://" not in body.lower()
+    ):
         return True
     return False
 
@@ -327,50 +405,143 @@ def _probe(path: str) -> bool:
 def _entry(
     text: str,
     line_no: int,
-    calls: dict[str, list[tuple[str, list[str]]]],
+    calls: dict[str, list[tuple[str, list[str], dict[str, str]]]],
     *,
     origin: str = "detector",
     filename: str = "<source>",
+    is_python: bool | None = None,
 ) -> str:
     """Name the entry that passes outside input. Empty means none reaches this line."""
 
     lines = text.splitlines()
     if line_no < 1 or line_no > len(lines):
         return ""
+    py = (filename.endswith(".py") or filename == "<source>") if is_python is None else is_python
     line = lines[line_no - 1]
-    func, is_route = _enclosing_detail(text, line_no, filename=filename)
+    func, is_route = _enclosing_detail(text, line_no, filename=filename, is_python=py)
     if _UNTRUSTED.search(line) and not _CONFIG.search(line):
         return func or f"line {line_no}"
-    names = _line_identifiers(text, line_no, line, filename=filename)
+    names = _line_identifiers(text, line_no, line, filename=filename, is_python=py)
+    if py:
+        names, tainted_local = _expand_locals(text, func, line_no, names, filename=filename)
+        if tainted_local:
+            return func or tainted_local
     if is_route and names:
         return func or f"line {line_no}"
     if not names:
         return ""
-    positions = _param_indexes(text, func, names, filename=filename) if func else []
+    param_map = _param_specs(text, func, names, filename=filename, is_python=py) if func else []
     callers = calls.get(func, []) if func else []
     if not callers:
-        if not positions:
+        if not param_map:
             return ""
         if origin == "assessment":
             return ""
-        return f"the parameter {names[0]}"
-    if not positions:
+        return f"the parameter {param_map[0][1]}"
+    if not param_map:
         return ""
-    for caller, arguments in callers:
-        for index in positions:
-            if index >= len(arguments):
-                return caller or f"the parameter {names[0]}"
-            value = arguments[index]
+    for caller, arguments, keywords in callers:
+        for index, pname in param_map:
+            if pname in keywords:
+                value = keywords[pname]
+            elif index is not None and index < len(arguments):
+                value = arguments[index]
+            elif index is not None:
+                return caller or f"the parameter {pname}"
+            else:
+                continue
             if _CONFIG.search(value):
                 continue
             if _UNTRUSTED.search(value) or not _literal_args(value):
-                return caller or f"the parameter {names[0]}"
+                return caller or f"the parameter {pname}"
     return ""
 
 
-def _line_identifiers(text: str, line_no: int, line: str, *, filename: str = "<source>") -> list[str]:
+def _expand_locals(
+    text: str,
+    func: str,
+    line_no: int,
+    names: list[str],
+    *,
+    filename: str = "<source>",
+) -> tuple[list[str], str]:
+    """Propagate up to 2 hops of intra-procedural local assignments before ``line_no``."""
+
+    tree = parse_python_ast(text, filename=filename)
+    if tree is None:
+        return names, ""
+    scope_node: ast.AST = tree
+    if func:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func:
+                end = node.end_lineno or node.lineno
+                if node.lineno <= line_no <= end:
+                    scope_node = node
+                    break
+    assigns: dict[str, tuple[set[str], bool]] = {}
+    for node in ast.walk(scope_node):
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+            lineno = node.lineno
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            targets = [node.target.id]
+            value = node.value
+            lineno = node.lineno
+        else:
+            continue
+        if lineno >= line_no:
+            continue
+        try:
+            rhs_text = ast.unparse(value)
+        except Exception:
+            rhs_text = ""
+        if _CONFIG.search(rhs_text) and not _UNTRUSTED.search(rhs_text):
+            continue
+        rhs_tainted = bool(_UNTRUSTED.search(rhs_text))
+        rhs_names = {
+            sub.id
+            for sub in ast.walk(value)
+            if isinstance(sub, ast.Name)
+            and sub.id not in _SINK_CALLEES
+            and sub.id not in {"True", "False", "None"}
+        }
+        for target in targets:
+            assigns[target] = (rhs_names, rhs_tainted)
+    expanded = list(dict.fromkeys(names))
+    seen = set(expanded)
+    frontier = list(expanded)
+    for _hop in range(2):
+        nxt: list[str] = []
+        for var in frontier:
+            info = assigns.get(var)
+            if info is None:
+                continue
+            rhs_names, rhs_tainted = info
+            if rhs_tainted:
+                return expanded, f"the local {var}"
+            for dep in rhs_names:
+                if dep not in seen:
+                    seen.add(dep)
+                    expanded.append(dep)
+                    nxt.append(dep)
+        if not nxt:
+            break
+        frontier = nxt
+    return expanded, ""
+
+
+def _line_identifiers(
+    text: str,
+    line_no: int,
+    line: str,
+    *,
+    filename: str = "<source>",
+    is_python: bool | None = None,
+) -> list[str]:
     names = [item for group in _NAME.findall(line) for item in group if item]
-    tree = parse_python_ast(text, filename=filename) if filename.endswith(".py") or filename == "<source>" else None
+    py = (filename.endswith(".py") or filename == "<source>") if is_python is None else is_python
+    tree = parse_python_ast(text, filename=filename) if py else None
     if tree is None:
         return list(dict.fromkeys(names))
     for node in ast.walk(tree):
@@ -395,22 +566,36 @@ def _literal_args(value: str) -> bool:
     return re.fullmatch(r"""['\"].*['\"]|\d+|None|True|False""", value.strip()) is not None
 
 
-def _param_indexes(text: str, func: str, names: list[str], *, filename: str = "<source>") -> list[int]:
-    tree = parse_python_ast(text, filename=filename) if filename.endswith(".py") or filename == "<source>" else None
+def _param_specs(
+    text: str,
+    func: str,
+    names: list[str],
+    *,
+    filename: str = "<source>",
+    is_python: bool = True,
+) -> list[tuple[int | None, str]]:
+    tree = parse_python_ast(text, filename=filename) if is_python else None
     if tree is None:
         return []
     wanted = set(names)
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != func:
             continue
-        indexes = [
-            index
-            for index, arg in enumerate(node.args.args)
-            if arg.arg in wanted
+        positional = [*node.args.posonlyargs, *node.args.args]
+        specs: list[tuple[int | None, str]] = [
+            (index, arg.arg) for index, arg in enumerate(positional) if arg.arg in wanted
         ]
-        if indexes:
-            return indexes
+        for arg in node.args.kwonlyargs:
+            if arg.arg in wanted:
+                specs.append((None, arg.arg))
+        if specs:
+            return specs
     return []
+
+
+def _param_indexes(text: str, func: str, names: list[str], *, filename: str = "<source>") -> list[int]:
+    py = filename.endswith(".py") or filename == "<source>"
+    return [idx for idx, _name in _param_specs(text, func, names, filename=filename, is_python=py) if idx is not None]
 
 
 def _enclosing(text: str, line_no: int) -> str:
@@ -418,8 +603,15 @@ def _enclosing(text: str, line_no: int) -> str:
     return func
 
 
-def _enclosing_detail(text: str, line_no: int, *, filename: str = "<source>") -> tuple[str, bool]:
-    tree = parse_python_ast(text, filename=filename) if filename.endswith(".py") or filename == "<source>" else None
+def _enclosing_detail(
+    text: str,
+    line_no: int,
+    *,
+    filename: str = "<source>",
+    is_python: bool | None = None,
+) -> tuple[str, bool]:
+    py = (filename.endswith(".py") or filename == "<source>") if is_python is None else is_python
+    tree = parse_python_ast(text, filename=filename) if py else None
     if tree is None:
         return "", False
     found = ""
@@ -453,10 +645,20 @@ def _is_route_decorator(dec: ast.expr) -> bool:
     return _ROUTE_DEC.search(unparsed) is not None
 
 
-def _sources(repo: Path, files: list[str]) -> dict[str, str]:
+def _python_paths(files: list[str], scope: ScopeResult | None) -> set[str]:
+    found = {relative for relative in files if relative.endswith(".py")}
+    if scope is not None:
+        for item in scope.files:
+            if item.language == "python":
+                found.add(item.path)
+    return found
+
+
+def _sources(repo: Path, files: list[str], *, py_paths: set[str] | None = None) -> dict[str, str]:
     found: dict[str, str] = {}
+    extra_py = py_paths or set()
     for relative in files:
-        if not relative.endswith((".py", ".js", ".ts", ".tsx")):
+        if not relative.endswith((".py", ".js", ".ts", ".tsx")) and relative not in extra_py:
             continue
         text = _read(repo, relative)
         if text is not None:
@@ -474,10 +676,15 @@ def _read(repo: Path, relative: str) -> str | None:
         return None
 
 
-def _calls(sources: dict[str, str]) -> dict[str, list[tuple[str, list[str]]]]:
-    found: dict[str, list[tuple[str, list[str]]]] = {}
+def _calls(
+    sources: dict[str, str],
+    *,
+    py_paths: set[str] | None = None,
+) -> dict[str, list[tuple[str, list[str], dict[str, str]]]]:
+    found: dict[str, list[tuple[str, list[str], dict[str, str]]]] = {}
+    extra_py = py_paths or set()
     for relative, text in sources.items():
-        if not relative.endswith(".py") or "(" not in text:
+        if (not relative.endswith(".py") and relative not in extra_py) or "(" not in text:
             continue
         tree = parse_python_ast(text, filename=relative)
         if tree is None:
@@ -499,7 +706,14 @@ def _calls(sources: dict[str, str]) -> dict[str, list[tuple[str, list[str]]]]:
                 name = _callee(node.func)
                 if name:
                     caller = self.stack[-1] if self.stack else "module"
-                    found.setdefault(name, []).append((caller, [ast.unparse(arg) for arg in node.args]))
+                    kwargs = {
+                        kw.arg: ast.unparse(kw.value)
+                        for kw in node.keywords
+                        if kw.arg is not None
+                    }
+                    found.setdefault(name, []).append(
+                        (caller, [ast.unparse(arg) for arg in node.args], kwargs)
+                    )
                 self.generic_visit(node)
 
         _Walk().visit(tree)

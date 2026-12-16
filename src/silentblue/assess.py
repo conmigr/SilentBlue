@@ -31,6 +31,7 @@ from silentblue.models import (
 )
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.playbooks import PLAYBOOKS, Playbook, playbook_for
+from silentblue.prompts import load_prompt
 from silentblue.rank import case_id_for
 from silentblue.roles import path_role
 from silentblue.titles import specific_title
@@ -39,20 +40,11 @@ from silentblue.scope import is_review_path, is_source_path
 from silentblue.redact import redact
 from silentblue.runtime import StageContext
 
-_SYSTEM = (
-    "You are a defensive security reviewer for Silent Blue. "
-    "Report missing or weak security controls. "
-    "Cite only files and lines you were shown. "
-    "Write a specific one-line defect title under 80 characters with no trailing period; never write Control gap or a package list. "
-    "In impact, explain the missing security boundary in context and the concrete attacker risk or operational concern. "
-    "In recommendation, explain why the change closes the gap and include a fenced replacement code block for those lines "
-    "that keeps a real run working, passes bound parameters into execute, and never invents unset environment variables. "
-    "For C and C++ excerpts, also look for memory-safety gaps: uninitialized locals, stack buffers shorter than a "
-    "literal write/read/I2C/SPI/HAL length, and unbounded libc sinks (gets, strcpy, strcat, sprintf, scanf %s). "
-    "Category memory-safety when that playbook fits. "
-    "Do not include a proof-of-concept, a payload, or steps that trigger the flaw. "
-    "Return one JSON object and nothing else."
-)
+def _system_prompt(repo: Path | None = None) -> str:
+    return load_prompt("assess-system", repo=repo).system
+
+
+_SYSTEM = load_prompt("assess-system").system
 _FAMILIES = ", ".join(sorted(PLAYBOOKS))
 _PRIORITY_WORDS = (
     "auth",
@@ -225,7 +217,7 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
     queued = len({path for unit in state.units for path in unit.paths})
     source_files = 0
     if state.scope is not None:
-        source_files = sum(1 for item in state.scope.files if is_source_path(item.path))
+        source_files = sum(1 for item in state.scope.files if is_source_path(item.path, item.language))
     ctx.note_progress(
         units_total=len(state.units),
         units_done=len(reviewed),
@@ -341,9 +333,13 @@ def run_d6(state: RunState, ctx: StageContext) -> RunState:
         return ctx.stamp(
             state.model_copy(update={"refute_status": "not_started", "miss_status": "not_started"})
         )
-    state = _refute_open(state, ctx, None)
-    if state.refute_status != "finished":
-        return ctx.stamp(state.model_copy(update={"miss_status": "not_started"}))
+    if ctx.config.verify in {"auto", "on"}:
+        # Second-layer verifier runs after reachability and clustering in D8/report.
+        state = state.model_copy(update={"refute_status": "finished"})
+    else:
+        state = _refute_open(state, ctx, None)
+        if state.refute_status != "finished":
+            return ctx.stamp(state.model_copy(update={"miss_status": "not_started"}))
     state = _miss_clean(state, ctx)
     return ctx.stamp(state)
 
@@ -421,7 +417,7 @@ def _one_review(
     if ctx.should_stop():
         return found, lost, [], [], "budget"
     user = _review_prompt(repo, unit, ctx, carried, known_rows, _excerpts(repo, unit.paths, ctx.config.budgets.max_excerpt_bytes))
-    raw = ctx.complete(_SYSTEM, user)
+    raw = ctx.complete(_system_prompt(repo), user)
     _store_reply(ctx, repo, run_id, raw if raw is not None else "(no reply)")
     if raw is None:
         if getattr(ctx._local, "refused", False) or ctx.budget_exhausted:
@@ -490,7 +486,7 @@ def _refute_open(state: RunState, ctx: StageContext, only: set[tuple[str, int, s
             continue
         if ctx.should_stop():
             return _stamped(ctx, findings, dropped, state, refute="stopped")
-        raw = ctx.complete(_SYSTEM, _refute_prompt(finding))
+        raw = ctx.complete(_system_prompt(repo), _refute_prompt(finding, repo=repo))
         _store_reply(ctx, repo, state.run_id, raw if raw is not None else "(no reply)")
         if raw is None:
             if getattr(ctx._local, "refused", False) or ctx.budget_exhausted or ctx.should_stop():
@@ -548,7 +544,7 @@ def _miss_clean(state: RunState, ctx: StageContext) -> RunState:
             title="Missed controls",
             paths=chunk,
         )
-        raw = ctx.complete(_SYSTEM, _miss_prompt(repo, chunk, ctx.config.budgets.max_excerpt_bytes))
+        raw = ctx.complete(_system_prompt(repo), _miss_prompt(repo, chunk, ctx.config.budgets.max_excerpt_bytes))
         _store_reply(ctx, repo, state.run_id, raw if raw is not None else "(no reply)")
         if raw is None:
             if getattr(ctx._local, "refused", False) or ctx.budget_exhausted or ctx.should_stop():
@@ -570,7 +566,7 @@ def _miss_clean(state: RunState, ctx: StageContext) -> RunState:
             present.add(key)
             added.append(key)
     state = _stamped(ctx, findings, dropped, state, miss="finished")
-    if not added:
+    if not added or ctx.config.verify in {"auto", "on"}:
         return state
     judged = _refute_open(state, ctx, set(added))
     if judged.refute_status == "stopped":
@@ -607,39 +603,20 @@ def _refutable(finding: Finding) -> bool:
     return True
 
 
-def _refute_prompt(finding: Finding) -> str:
-    return (
-        f"Judge one open row. case {finding.case_id} "
-        f"rule {finding.rule_id} at {finding.file}:{finding.line}. "
-        f"Role {path_role(finding.file)}. "
-        "Return one JSON object and nothing else. "
-        '{"keep": true} when the line is a real control gap. '
-        '{"close": "mentioned", "span": "<text on that line>"} when an evidence close applies. '
-        "close is one of mentioned, fixture, instructional, document, not_a_sink, "
-        "bound_parameter, fixed_clause. "
-        "Use instructional when the span is operator/CLI warning prose or a default label "
-        "such as Default_Password, not a real credential. "
-        "The span must be copied from the line. "
-        "Do not close a live credential. Do not include a proof-of-concept.\n"
-        f"Line: {finding.snippet}"
+def _refute_prompt(finding: Finding, repo: Path | None = None) -> str:
+    return load_prompt("assess-refute", repo=repo).render_user(
+        case_id=finding.case_id,
+        rule_id=finding.rule_id,
+        file=finding.file,
+        line=finding.line,
+        role=finding.role or path_role(finding.file),
+        snippet=finding.snippet,
     )
 
 
 def _miss_prompt(repo: Path, paths: list[str], max_bytes: int) -> str:
     excerpts = _excerpts(repo, paths, max_bytes)
-    return (
-        "These product files were read and still need a missed-control pass "
-        "(detectors found nothing significant, or only secrets/hygiene rows). "
-        "Name a missing control the line patterns cannot see, with file, line, and a specific one-line title without a trailing period, "
-        "explain the security context and concrete risk in impact, and provide an explanation plus fenced replacement code in recommendation, "
-        "or return an empty observations array. "
-        "Prefer access-control gaps: a handler that loads a record by request id without comparing the caller "
-        "to the owner/tenant, missing auth middleware, or an open permitAll-style route. "
-        "Category access-control when that playbook fits. "
-        "Do not use Control gap as a title. Do not include a proof-of-concept or a payload.\n"
-        f"{excerpts}\n\n"
-        'Return one JSON object {"observations": [{"file", "line", "category", "title", "impact", "recommendation"}]}.'
-    )
+    return load_prompt("assess-miss", repo=repo).render_user(excerpts=excerpts)
 
 
 def _read_refute(raw: str | None) -> tuple[str, str, str] | None:
@@ -889,30 +866,17 @@ def _review_prompt(
         if item.file in unit.paths and item.verdict != "inconclusive"
     ][:12]
     graph_text = ctx.graph.summary(unit.paths) if ctx.graph_ready else "(none)"
-    return (
-        f"{_threat_card(repo, _state_dir(ctx), output_dir=getattr(ctx, 'output_dir', None), cwd=getattr(ctx, 'cwd', None))}\n\n"
-        "Open cases on these files. An unsettled detector case stays open unless "
-        "you cite a line. A model finding stays open unless you cite the line "
-        "that now enforces the control.\n"
-        + ("\n".join(case_lines) or "(none)")
-        + "\n\nDetector rows already confirmed in code:\n"
-        + ("\n".join(recorded) or "(none)")
-        + f"\n\nSymbol graph:\n{graph_text}\n\n"
-        f"Source excerpts:\n{excerpts}\n\n"
-        'Return one JSON object {"observations": [{"file", "line", "category", "title", '
-        '"impact", "recommendation"}], "cleared": [{"case_id", "file", "line"}], '
-        '"confirmed": [{"case_id", "file", "line"}]}. '
-        "file and line must appear in the excerpts. "
-        "category is a short word you choose. "
-        "An observation is a missing or weak control. "
-        "title is one short phrase without a trailing period that names the defect, such as Timing side channel in token comparison. "
-        "Do not use Control gap. Do not put a package list in the title. "
-        "impact explains what security control is missing on that line and why the resulting risk is a concern. "
-        "recommendation explains why the fix closes the vulnerability followed by a fenced code block with the exact replacement lines. "
-        "Name the API or setting. Do not include a proof-of-concept or a payload. "
-        "A cleared item cites the line that shows the control in place. "
-        "A confirmed item cites the line where a caller value enters the sink. "
-        "Use an empty observations array when you see no new gap."
+    return load_prompt("assess-review", repo=repo).render_user(
+        threat_card=_threat_card(
+            repo,
+            _state_dir(ctx),
+            output_dir=getattr(ctx, "output_dir", None),
+            cwd=getattr(ctx, "cwd", None),
+        ),
+        case_lines="\n".join(case_lines) or "(none)",
+        recorded="\n".join(recorded) or "(none)",
+        graph_text=graph_text,
+        excerpts=excerpts,
     )
 
 
@@ -1117,7 +1081,7 @@ def _ask(ctx: StageContext, user: str, model: type[BaseModel]) -> BaseModel | No
         return parsed
     retry = ctx.complete(
         _SYSTEM,
-        user + "\n\nThe previous reply was not valid JSON for the requested object. Return one JSON object.",
+        f"{user}\n\n{load_prompt('json-retry').user}",
     )
     parsed = _validate(retry, model)
     if parsed is None and retry is not None:

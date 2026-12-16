@@ -7,6 +7,7 @@ import re
 
 from pydantic import BaseModel, ValidationError
 
+from silentblue.prompts import load_prompt
 from silentblue.redact import redact
 from silentblue.runtime import StageContext
 
@@ -19,9 +20,10 @@ def ask_json(ctx: StageContext, system: str, user: str, shape: type[BaseModel]) 
     parsed = _fit(raw, shape)
     if parsed is not None or raw is None:
         return parsed
+    retry_suffix = load_prompt("json-retry").user
     retry = ctx.complete(
         system,
-        prompt + "\n\nThe previous reply was not a valid JSON object. Return one JSON object.",
+        f"{prompt}\n\n{retry_suffix}",
     )
     parsed = _fit(retry, shape)
     if parsed is None and retry is not None:

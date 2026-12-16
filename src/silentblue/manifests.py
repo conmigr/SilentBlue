@@ -7,6 +7,7 @@ artifacts. They do not trigger dependency advisories or unpinned-manifest gaps.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -106,20 +107,21 @@ RUNTIME_RUNNERS: frozenset[str] = frozenset(
     {"gunicorn", "uvicorn", "hypercorn", "daphne", "waitress", "celery", "alembic"}
 )
 
-_digest_cache: str = ""
+_digest_cache: dict[str, str] = {}
 
 
 def ruleset_digest() -> str:
-    """Short hash of the core analysis modules so code updates evict stale state."""
+    """Short hash of the core analysis modules and prompt templates."""
 
-    global _digest_cache
-    if _digest_cache:
-        return _digest_cache
+    override = os.environ.get("SILENTBLUE_PROMPTS_DIR", "").strip()
+    if not override and "" in _digest_cache:
+        return _digest_cache[""]
     base = Path(__file__).resolve().parent
     names = (
         "assess.py",
         "c_memory.py",
         "catalog.py",
+        "cluster.py",
         "coverage.py",
         "deploy.py",
         "detectors.py",
@@ -129,15 +131,18 @@ def ruleset_digest() -> str:
         "languages.py",
         "manifests.py",
         "playbooks.py",
+        "prompts.py",
         "reach.py",
         "reading.py",
         "repair.py",
         "report.py",
         "request_routing.py",
         "reviewlist.py",
+        "roles.py",
         "scope.py",
         "supply.py",
         "titles.py",
+        "verify.py",
     )
     hasher = hashlib.sha256()
     for name in names:
@@ -147,8 +152,29 @@ def ruleset_digest() -> str:
             hasher.update(target.read_bytes())
         except OSError:
             continue
-    _digest_cache = hasher.hexdigest()[:12]
-    return _digest_cache
+    prompts_dir = base / "prompts"
+    if prompts_dir.is_dir():
+        for target in sorted(prompts_dir.glob("*.md")):
+            try:
+                hasher.update(f"prompts/{target.name}".encode("utf-8"))
+                hasher.update(target.read_bytes())
+            except OSError:
+                continue
+    if override:
+        override_path = Path(override).expanduser()
+        if override_path.is_dir() and not is_reparse_point(override_path):
+            for target in sorted(override_path.glob("*.md")):
+                if is_reparse_point(target) or not is_within(override_path.resolve(), target):
+                    continue
+                try:
+                    hasher.update(f"override/{target.name}".encode("utf-8"))
+                    hasher.update(target.read_bytes())
+                except OSError:
+                    continue
+    digest = hasher.hexdigest()[:12]
+    if not override:
+        _digest_cache[""] = digest
+    return digest
 
 
 def is_requirement_candidate(relative: str) -> bool:

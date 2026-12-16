@@ -30,6 +30,7 @@ from silentblue.models import Finding, RemediateResult, RemediationCase
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.playbooks import playbook_for
 from silentblue.policy import review_patch
+from silentblue.prompts import load_prompt, render_prompt
 from silentblue.redact import configure_logging, redact
 from silentblue.runner import _model_client, _prepare_model, _require_repo
 from silentblue.triage import accepted_case_ids
@@ -38,25 +39,7 @@ from silentblue.workspace import manifest_dir_for, remediation_dir_for
 
 logger = logging.getLogger(__name__)
 
-_SYSTEM = (
-    "You are a developer harness for Silent Blue. "
-    "Review one finding before you recommend a change. "
-    "Say whether the pattern is real on this runtime path. "
-    "Say what a real run does if the change is applied: the same query results, the same credentials, "
-    "or a crash, an empty result, or a missing variable. "
-    "Recommend a replacement only when that change is viable. "
-    "A viable SQL change passes the new bind parameter into execute. "
-    "Building params and leaving the old call is not viable. "
-    "A viable credential change keeps the existing file. "
-    "load_dotenv() takes an explicit path to the repository .env. "
-    "Do not require a variable the project never sets. "
-    "If the fix would break the run, set viable to false, leave replacement empty, and say what would break. "
-    "Do not include a proof of concept, a payload, or a comment that shows how to trigger the flaw. "
-    "Edit only the file you were shown. "
-    "Keep tests in place. "
-    "Keep security controls enabled. "
-    "Return one JSON object and nothing else."
-)
+_SYSTEM = load_prompt("remediate-patch").system
 _REFUSAL = {
     "bind_not_passed": "The patch does not pass the new parameter into execute. That is not a viable fix.",
     "missing_variable": "The patch requires a variable this project never sets. A real run would raise.",
@@ -292,24 +275,21 @@ def _draft_case(
     lines, _trailing = split_lines(source)
     window = _window(lines, finding.line, ctx.config.budgets.max_excerpt_bytes)
     guidance = playbook.render() if playbook is not None else f"Control family: {finding.control_family}"
-    user = (
-        f"{guidance}\n"
-        f"Repair guidance: {finding.remediation}\n"
-        f"Gap: {finding.title} at {finding.file}:{finding.line}\n"
-        + (f"Threat model: {finding.threat_note}\n" if finding.threat_note else "")
-        + f"Rule: {finding.rule_id}\n"
-        + f"Verdict: {finding.verdict}\n"
-        + f"Source line: {finding.snippet}\n\n"
-        + f"## {finding.file}\n{window}\n\n"
-        + "Return JSON with valid, viable, impact, summary, file, start_line, end_line, and replacement. "
-        + "valid is true when the pattern is real on this path. "
-        + "viable is true only when the replacement keeps a real run working. "
-        + "impact is what changes for that run. "
-        + "start_line and end_line are inclusive line numbers from this file. "
-        + "replacement is the new text for that range, or empty when the change is not viable. "
-        + f"The only file you may change is {finding.file}."
+    system, user = render_prompt(
+        "remediate-patch",
+        repo=repo,
+        guidance=guidance,
+        remediation=finding.remediation,
+        title=finding.title,
+        file=finding.file,
+        line=finding.line,
+        threat_line=f"Threat model: {finding.threat_note}\n" if finding.threat_note else "",
+        rule_id=finding.rule_id,
+        verdict=finding.verdict,
+        snippet=finding.snippet,
+        window=window,
     )
-    parsed = ask_json(ctx, _SYSTEM, user, _PatchDraft)
+    parsed = ask_json(ctx, system, user, _PatchDraft)
     if not isinstance(parsed, _PatchDraft):
         reason = "budget" if ctx.budget_exhausted else "unparseable"
         return RemediationCase(**base, status="refused", refusal=reason)

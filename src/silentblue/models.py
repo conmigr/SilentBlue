@@ -11,6 +11,18 @@ Severity = Literal["critical", "high", "medium", "low", "info"]
 StageName = Literal["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"]
 StageOutcome = Literal["completed", "cached", "not_run", "skipped", "degraded"]
 ProfileName = Literal["detect", "assess"]
+VerifyMode = Literal["off", "auto", "on"]
+Role = Literal["", "product", "test", "specimen", "docs", "vendor", "generated"]
+VerifyVerdict = Literal[
+    "confirmed_actionable",
+    "confirmed_misclassified_rule",
+    "escalated_from_latent",
+    "low_risk_hygiene",
+    "false_positive_pattern",
+    "false_positive_scope",
+    "needs_verification",
+]
+VerifyPriority = Literal["", "P1", "P2", "P3", "none"]
 Verdict = Literal[
     "detector",
     "pending",
@@ -65,6 +77,55 @@ class ComponentDetail(BaseModel):
     relationship: Literal["", "direct", "transitive"] = ""
 
 
+class VerificationRef(BaseModel):
+    """One verified repository line cited by the second-layer verifier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file: str
+    line: int = Field(ge=1)
+    note: str = ""
+
+
+class VerificationRecord(BaseModel):
+    """Second-layer evidence-first verification outcome stored on one finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verdict: VerifyVerdict
+    priority: VerifyPriority = ""
+    actual_role: Role = ""
+    suggested_rule_id: str = ""
+    adjacent_risk: str = ""
+    proposed_cvss_vector: str = ""
+    remediation_safe: bool = True
+    safe_remediation: str = ""
+    rationale: str = ""
+    missing_context: str = ""
+    defect_hint: str = ""
+    via_cluster: str = ""
+    evidence_refs: list[VerificationRef] = Field(default_factory=list)
+
+
+class VerificationSummary(BaseModel):
+    """Aggregate report-level statistics from the second-layer verifier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["completed", "partial", "skipped"] = "completed"
+    model: str = ""
+    reviewed: int = 0
+    bulk_triaged: int = 0
+    clusters_evaluated: int = 0
+    escalated_from_latent: int = 0
+    dismissed: int = 0
+    needs_verification: int = 0
+    calls: int = 0
+    distribution: list[dict[str, object]] = Field(default_factory=list)
+    rule_signal: list[dict[str, object]] = Field(default_factory=list)
+    defect_hints: list[dict[str, object]] = Field(default_factory=list)
+
+
 class Finding(BaseModel):
     """One control gap bound to a file and line."""
 
@@ -95,8 +156,11 @@ class Finding(BaseModel):
     advisory_id: str = ""
     advisory_ids: list[str] = Field(default_factory=list)
     component: ComponentDetail | None = None
-    role: Literal["", "product", "test", "specimen", "docs"] = ""
+    role: Role = ""
     owner_confirm: Literal["", "recorded", "stale"] = ""
+    cluster_id: str = ""
+    cluster_key: str = ""
+    verification: VerificationRecord | None = None
 
     @field_validator("verdict", mode="before")
     @classmethod
@@ -265,6 +329,9 @@ class RunState(BaseModel):
     refute_status: str = ""
     miss_status: str = ""
     cleared_keys: list[str] = Field(default_factory=list)
+    reach_applied: bool = False
+    verify_status: str = ""
+    verification_summary: VerificationSummary | None = None
 
 
 class CheckpointEnvelope(BaseModel):
@@ -317,7 +384,7 @@ class FinalReport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.0", "1.1"] = "1.1"
+    schema_version: Literal["1.0", "1.1", "1.2"] = "1.2"
     tool: Literal["silentblue"] = "silentblue"
     version: str
     ruleset_digest: str = ""
@@ -337,6 +404,7 @@ class FinalReport(BaseModel):
     findings: list[Finding]
     dropped: list[DroppedFinding]
     coverage: CoverageLedger | None = None
+    verification_summary: VerificationSummary | None = None
 
     @model_validator(mode="after")
     def case_ids_are_assigned(self) -> FinalReport:
@@ -376,6 +444,13 @@ class ScopeConfig(BaseModel):
             ".cursor",
             ".agents",
             "backups",
+            "target",
+            "out",
+            ".next",
+            ".nuxt",
+            "coverage",
+            "site-packages",
+            "bower_components",
         ]
     )
     exclude_exts: list[str] = Field(
@@ -404,6 +479,10 @@ class ScopeConfig(BaseModel):
         ]
     )
     exclude_globs: list[str] = Field(default_factory=list)
+    vendor_globs: list[str] = Field(default_factory=list)
+    generated_globs: list[str] = Field(default_factory=list)
+    test_globs: list[str] = Field(default_factory=list)
+    product_globs: list[str] = Field(default_factory=list)
 
     @field_validator("exclude_exts")
     @classmethod
@@ -467,6 +546,7 @@ class AppConfig(BaseModel):
 
     profile: ProfileName = "detect"
     advisories: Literal["off", "osv"] = "off"
+    verify: VerifyMode = "off"
     scope: ScopeConfig = Field(default_factory=ScopeConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
@@ -603,6 +683,22 @@ class IngestResult(BaseModel):
     findings_path: str | None = None
     manifest_path: str | None = None
     model_calls: int = 0
+
+
+class VerifyResult(BaseModel):
+    """Process result returned by standalone verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    exit_code: int
+    message: str
+    finding_count: int = 0
+    product_gaps: int = 0
+    model_calls: int = 0
+    findings_path: str | None = None
+    actual_cost_usd: float | None = None
+    usage_known: bool = True
+    rate_known: bool = True
 
 
 class BatchRepoResult(BaseModel):

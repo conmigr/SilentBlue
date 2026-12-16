@@ -25,6 +25,7 @@ from silentblue.model import configured_model, route_status
 from silentblue.runner import clean_repo, estimate_repo, resolve_state_dir, run_scan
 from silentblue.session import run_session
 from silentblue.validate import run_validate
+from silentblue.verify import run_verify
 
 app = typer.Typer(
     add_completion=False,
@@ -73,11 +74,20 @@ def estimate(
     repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False),
     config: Path | None = typer.Option(None, "--config"),
     profile: str | None = typer.Option(None, "--profile"),
+    verify: bool | None = typer.Option(
+        None, "--verify/--no-verify", help="Include or exclude second-layer verification calls."
+    ),
 ) -> None:
     """Preview scope. Estimation makes no model calls."""
 
     try:
-        code, text = estimate_repo(repo=repo, config_path=config, cwd=Path.cwd(), profile=profile)
+        code, text = estimate_repo(
+            repo=repo,
+            config_path=config,
+            cwd=Path.cwd(),
+            profile=profile,
+            verify=verify,
+        )
     except SilentBlueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=exc.exit_code) from exc
@@ -125,6 +135,11 @@ def scan(
     resume: bool = typer.Option(False, "--resume"),
     fresh: bool = typer.Option(False, "--fresh", help="Ignore previous findings and checkpoints."),
     osv: bool = typer.Option(False, "--osv", help="Query OSV for pinned PyPI and npm packages."),
+    verify: bool | None = typer.Option(
+        None,
+        "--verify/--no-verify",
+        help="Enable or disable the second-layer verification agent for this scan.",
+    ),
 ) -> None:
     """Scan a repository and write the selected report formats."""
 
@@ -147,6 +162,7 @@ def scan(
         profile=profile,
         formats=selected,
         osv=True if osv else None,
+        verify=verify,
     )
     stream = sys.stderr if result.exit_code else sys.stdout
     lines = [
@@ -163,6 +179,81 @@ def scan(
         )
     _emit(lines, stream=stream)
     raise typer.Exit(code=result.exit_code)
+
+
+@app.command()
+def verify(
+    repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False),
+    findings: Path | None = typer.Option(None, "--findings"),
+    config: Path | None = typer.Option(None, "--config"),
+    state_dir: Path | None = typer.Option(None, "--state-dir"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
+    report_format: str = typer.Option(
+        "json,md,sarif,html,pdf",
+        "--format",
+        help="Comma-separated list: json, md, sarif, html, pdf, yaml.",
+    ),
+) -> None:
+    """Run the second-layer verification agent on an existing report."""
+
+    try:
+        selected = parse_formats(report_format)
+    except SilentBlueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+    result = run_verify(
+        repo=repo,
+        findings=findings,
+        config_path=config,
+        state_dir=state_dir,
+        output_dir=output_dir,
+        cwd=Path.cwd(),
+        formats=selected,
+    )
+    stream = sys.stderr if result.exit_code else sys.stdout
+    lines = [
+        f"silentblue {__version__}",
+        result.message,
+        f"findings: {result.finding_count}",
+        f"model_calls: {result.model_calls}",
+    ]
+    if result.findings_path:
+        lines.append(f"report: {result.findings_path}")
+    lines.append(
+        f"actual_cost_usd: {format_usd(result.actual_cost_usd, result.usage_known and result.rate_known)}"
+    )
+    _emit(lines, stream=stream)
+    raise typer.Exit(code=result.exit_code)
+
+
+@app.command()
+def prompts(
+    action: str = typer.Argument("list", help="list or show."),
+    name: str | None = typer.Argument(None, help="Prompt id when action is show."),
+    repo: Path | None = typer.Option(None, "--repo"),
+) -> None:
+    """Inspect versioned prompt templates (including SILENTBLUE_PROMPTS_DIR overrides)."""
+
+    from silentblue.prompts import get_prompt, list_prompts
+
+    try:
+        if action == "list":
+            items = list_prompts(repo=repo)
+            lines = [f"{item.prompt_id} ({item.stage} v{item.version})  {item.description}" for item in items]
+            _emit(lines or ["No prompts found."])
+            raise typer.Exit(code=0)
+        if action == "show" and name:
+            tpl = get_prompt(name, repo=repo)
+            if tpl is None:
+                typer.echo(f"error: unknown prompt {name}", err=True)
+                raise typer.Exit(code=2)
+            typer.echo(tpl.source.read_text(encoding="utf-8"))
+            raise typer.Exit(code=0)
+    except SilentBlueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+    typer.echo("error: use 'prompts list' or 'prompts show <name>'", err=True)
+    raise typer.Exit(code=2)
 
 
 @app.command()

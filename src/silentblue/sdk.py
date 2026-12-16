@@ -11,10 +11,11 @@ from pathlib import Path
 from silentblue.batch import run_batch
 from silentblue.deploy import run_deploy
 from silentblue.ingest import run_ingest
-from silentblue.models import BatchResult, DeployResult, IngestResult, RemediateResult, ScanResult, ValidateResult
+from silentblue.models import BatchResult, DeployResult, IngestResult, RemediateResult, ScanResult, ValidateResult, VerifyResult
 from silentblue.remediate import run_remediate
 from silentblue.runner import clean_repo, estimate_repo, run_scan
 from silentblue.validate import run_validate
+from silentblue.verify import run_verify
 
 
 def _path(value: str | Path | None) -> Path | None:
@@ -35,6 +36,7 @@ def scan(
     resume: bool = False,
     fresh: bool = False,
     osv: bool | None = None,
+    verify: str | bool | None = None,
 ) -> ScanResult:
     """Scan one repository and write the report into the external workspace."""
 
@@ -49,6 +51,7 @@ def scan(
         fresh=fresh,
         profile=profile,
         osv=osv,
+        verify=verify,
     )
 
 
@@ -57,10 +60,30 @@ def estimate(
     *,
     config: str | Path | None = None,
     profile: str | None = None,
+    verify: str | bool | None = None,
 ) -> tuple[int, str]:
     """Preview scope. Estimation makes no model calls."""
 
-    return estimate_repo(repo=Path(repo), config_path=_path(config), profile=profile)
+    return estimate_repo(repo=Path(repo), config_path=_path(config), profile=profile, verify=verify)
+
+
+def verify(
+    repo: str | Path,
+    *,
+    findings: str | Path | None = None,
+    config: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    output_dir: str | Path | None = None,
+) -> VerifyResult:
+    """Run the second-layer verification agent on an existing report."""
+
+    return run_verify(
+        repo=Path(repo),
+        findings=_path(findings),
+        config_path=_path(config),
+        state_dir=_path(state_dir),
+        output_dir=_path(output_dir),
+    )
 
 
 def clean(

@@ -38,8 +38,8 @@ _TLS_REPAIR = (
 
 _JS_FUNCTION = re.compile(r"(?i)\bnew\s+Function\s*\(")
 _RUBY_INTERP = re.compile(r"#\{")
-_RUBY_SHELL = re.compile(r"(?i)\b(?:system|exec)\s*\(|`[^`]*#\{")
-_RUBY_EVAL = re.compile(r"(?i)\beval\s*\(")
+_RUBY_SHELL = re.compile(r"(?i)(?<![.\w])(?:system|exec)\s*\(|`[^`]*#\{")
+_RUBY_EVAL = re.compile(r"(?i)(?<![.\w])eval\s*\(")
 _RUBY_TLS = re.compile(r"VERIFY_NONE|\bverify_mode\s*=")
 _C_SHELL = re.compile(r"\b(?:system|popen)\s*\(")
 _C_BUILT = re.compile(r"%s|\+\s*|strcat\s*\(")
@@ -48,19 +48,22 @@ _RUST_SHELL = re.compile(r"""Command::new\(\s*"(?:sh|bash|cmd)""")
 _RUST_SQL = re.compile(r"""(?i)format!\(\s*"[^"]*SELECT""")
 _RUST_TLS = re.compile(r"danger_accept_invalid_certs\(\s*true\s*\)")
 _GO_SHELL = re.compile(r"""exec\.Command\(\s*"(?:sh|bash|cmd)""")
-_GO_SQL = re.compile(r"""(?i)fmt\.Sprintf\(\s*"[^"]*SELECT""")
+_GO_SQL = re.compile(
+    r"""(?i)(?:fmt\.Sprintf\(\s*"[^"]*(?:SELECT|INSERT|UPDATE|DELETE)\b"""
+    r"""|\.(?:Exec|ExecContext|Query|QueryContext|QueryRow|QueryRowContext)\s*\([^)\n]*(?:fmt\.Sprintf|\+))"""
+)
 _GO_TLS = re.compile(r"InsecureSkipVerify:\s*true")
 _JAVA_SHELL = re.compile(r"Runtime\.getRuntime\(\)\.exec\s*\(")
 _JAVA_SQL = re.compile(r"""(?i)"(?:SELECT|INSERT|UPDATE|DELETE)\b[^"]*"\s*\+""")
 _JAVA_TLS = re.compile(r"NoopHostnameVerifier|ALLOW_ALL_HOSTNAME_VERIFIER|TrustAll")
-_PHP_SHELL = re.compile(r"(?i)\b(?:shell_exec|passthru|system|exec)\s*\(")
-_PHP_EVAL = re.compile(r"(?i)\beval\s*\(")
+_PHP_SHELL = re.compile(r"(?i)(?<!->)(?<![.:])\b(?:shell_exec|passthru|system|exec)\s*\(")
+_PHP_EVAL = re.compile(r"(?i)(?<!->)(?<![.:])\beval\s*\(")
 _PHP_TLS = re.compile(r"(?i)CURLOPT_SSL_VERIFYPEER\s*,\s*false")
 _CS_SHELL = re.compile(r"(?i)UseShellExecute\s*=\s*true|Process\.Start\s*\(")
 _CS_SQL = re.compile(r"""(?i)"(?:SELECT|INSERT|UPDATE|DELETE)\b[^"]*"\s*\+""")
 _CS_TLS = re.compile(r"ServerCertificateCustomValidationCallback")
 _SH_EVAL = re.compile(r"(?i)\beval\s+")
-_SH_TLS = re.compile(r"(?i)(?:curl|wget)\b.*(?:\s-k\b|--insecure)|SkipCertificateCheck")
+_SH_TLS = re.compile(r"(?i)(?:curl|wget)\b.*(?:\s-k\b|--insecure\b|--no-check-certificate\b)|SkipCertificateCheck")
 _PLAIN_CALL = re.compile(r"""(?i)(?:system|exec|popen|Function)\s*\(\s*['\"][^'\"]*['\"]\s*\)""")
 
 

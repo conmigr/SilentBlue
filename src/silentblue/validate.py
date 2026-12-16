@@ -9,6 +9,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict
 
 from silentblue.asking import ask_json
+from silentblue.prompts import render_prompt
 from silentblue.casefiles import (
     DIRNAME,
     assert_real_dir,
@@ -238,23 +239,17 @@ def _panel(
     numbered = _numbered(destination)
     votes: list[PanelVote] = []
     for role, duty in ROLES:
-        system = (
-            f"You are the {role} for Silent Blue. {duty} "
-            "Read only the file you were shown. "
-            "Vote on whether the named control holds. "
-            "Return one JSON object and nothing else."
-        )
-        user = (
-            f"{guidance}\n"
-            f"Case {case.case_id} repairs {relative}:{case.line}.\n"
-            f"Gap: {case.title}\n"
-            f"Proposed change:\n{case.replacement}\n\n"
-            f"Patched file {relative}:\n{numbered}\n\n"
-            'Return JSON {"vote": "fixed" | "partial" | "not_fixed" | "inconclusive", "reason": "..."}. '
-            "fixed means the control holds. "
-            "partial means the repair is incomplete. "
-            "not_fixed means the gap is still present. "
-            "inconclusive means the file is not enough to decide."
+        system, user = render_prompt(
+            "validate-panel",
+            role=role,
+            duty=duty,
+            guidance=guidance,
+            case_id=case.case_id,
+            relative=relative,
+            line=case.line,
+            title=case.title,
+            replacement=case.replacement,
+            numbered=numbered,
         )
         parsed = ask_json(ctx, system, user, _VoteDraft)
         if not isinstance(parsed, _VoteDraft):

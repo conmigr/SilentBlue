@@ -52,6 +52,11 @@ If `certifi` is installed for that Python and its file sits outside the reposito
 
 `SILENTBLUE_CA_BUNDLE` replaces the system store. Leave it unset when `ca bundle: ok`. Set it only when the system store still fails, and point it at a CA file outside the repository. A missing file, a file that will not load, or a file inside the repository is reported as missing even when the system store is fine.
 
+## Second-layer verification (`verify`) and custom prompts
+
+- **Verification skipped or budget stopped:** `detect` skips verification unless `--verify` or `SILENTBLUE_VERIFY=on` is set (keeping `detect` at 0 model calls). `assess` runs verification automatically (`verify: auto`). Use `--no-verify` to opt out for a run, or set `SILENTBLUE_VERIFY_PROVIDER` and `SILENTBLUE_VERIFY_MODEL` to route verification to a stronger model than D4.
+- **Custom prompt override rejected:** `SILENTBLUE_PROMPTS_DIR` must point to a real directory outside the repository being scanned (symlinks and in-repo paths are refused). Editing an override updates `ruleset_digest` so stale checkpoints are not reused.
+
 ## OSV could not be reached
 
 The scan message says the advisory check did not complete. `/status` shows `advisories  degraded`, and the process exits 1. The note names the URL.
@@ -86,7 +91,7 @@ Inside `run`, ask `what model am I using?`. `/status` and `python -m silentblue 
 
 Exit 2 means the run was refused before a report. Exit 1 with `assessment degraded` means the report was written and a model call failed. The finish line names the failure: `credential`, `unreachable`, `endpoint error`, or `empty reply`. `model endpoint rejected the credential` is the key. `model endpoint was unreachable` is the network or `SILENTBLUE_BASE_URL`.
 
-`The model was not called` means this scan made no request. `The model ran and returned no token counts` means the replies arrived without usage. `N calls returned tokens` means the model answered. `assessment gaps added: 0` with `Model review complete` means the model read the list and named no new gap. `model review incomplete` means at least one list path was not read. The process exits 1, the title says Partial, and the next step is `/scan resume`. An open non-latent product gap also exits 1 with `release gate`. A test secret, a specimen, a docs row, and a `latent` row do not.
+`The model was not called` means this scan made no request. `The model ran and returned no token counts` means the replies arrived without usage. `N calls returned tokens` means the model answered. `assessment gaps added: 0` with `Model review complete` means the model read the list and named no new gap. `model review incomplete` means at least one list path was not read. The process exits 1, the title says Partial, and the next step is `/scan resume`. An open non-latent product gap also exits 1 with `release gate`. A test secret, a specimen, a docs, vendor, or generated row, a `latent` row, and a verified-dismissed row do not.
 
 `/model draft` makes no model call. `/model draft assess` and `/scan assess` ask for `yes` before they spend.
 
@@ -104,11 +109,11 @@ A draft lives in `scans/<repo>/security-scan/threat-model.json` outside the repo
 
 ## Directories were left out
 
-`show exclusions` lists every directory name the scan leaves out, then the ones that exist in this repository. `.claude`, `.cursor`, `.agents`, `scans`, and `backups` are on that list, along with `.git`, `node_modules`, virtualenv directories, and legacy `security-scan` / `security-remediation` folders. A file inside one of those directories is not a finding and is not sent to the model. `/exclusions` is the same command.
+`show exclusions` lists every directory name the scan leaves out, then the ones that exist in this repository. `.claude`, `.cursor`, `.agents`, `scans`, and `backups` are on that list, along with `.git`, `node_modules`, `bower_components`, `site-packages`, `target`, `out`, `.next`, `.nuxt`, `coverage`, virtualenv directories, and legacy `security-scan` / `security-remediation` folders. A file inside one of those directories is not a finding and is not sent to the model. `/exclusions` is the same command.
 
 Initialized git submodules under the repository root are walked with the tree. Paths declared in `.gitmodules` that are missing or empty show as `submodule_uninitialized` / `submodule_empty` under `/exclusions`. Silent Blue does not clone those checkouts or leave the scanned root.
 
-`/skills` lists the procedures shipped with the harness. `/skill detect` prints one procedure. The session does not run the steps by itself. `/triage` lists decisions you have already recorded. `/triage assign` names an owner. `/triage accept` stores an accepted risk outside the repository until the date you give. `/triage confirm` is only for a `hardcoded-secret` on a test path.
+`/skills` lists the procedures shipped with the harness. `/skill detect` prints one procedure. `/prompts` lists the versioned prompt templates and `/prompt verify-finding` prints one. `/verify` runs the second-layer verification pass after showing the cost estimate and asking `yes`/`no`. The session does not run the steps by itself. `/triage` lists decisions you have already recorded. `/triage assign` names an owner. `/triage accept` stores an accepted risk outside the repository until the date you give. `/triage confirm` is only for a `hardcoded-secret` on a test path.
 
 A detect report includes a coverage ledger. Saturated means every in-scope file was checked or has a skip reason. An assess review has a second ledger. Unread paths leave model coverage unsaturated and the title Partial.
 
