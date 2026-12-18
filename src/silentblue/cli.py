@@ -103,6 +103,11 @@ def run(
         None, "--output-dir", help="External root for per-repo scan outputs (default: ./scans)."
     ),
     manifest_dir: Path | None = typer.Option(None, "--manifest-dir"),
+    fresh: bool = typer.Option(
+        False,
+        "--fresh",
+        help="Force an opening detect scan even when findings.json already exists.",
+    ),
 ) -> None:
     """Open a session. Type /help at the prompt."""
 
@@ -112,6 +117,7 @@ def run(
         output_dir=output_dir,
         manifest_dir=manifest_dir,
         router=True,
+        fresh_open=fresh,
     )
     raise typer.Exit(code=code)
 

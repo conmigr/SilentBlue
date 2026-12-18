@@ -418,7 +418,8 @@ def test_a_restart_shows_the_kept_osv_findings(workspace, monkeypatch):
     )
     assert code == 0
     text = "\n".join(output)
-    assert "Kept from the last OSV query" in text
+    assert "Kept from the last OSV query" in text or "Loaded the last report" in text
+    assert "How to run this session" in text
     assert "OSV findings: 1" in text
     assert "GHSA-aaaa-bbbb-cccc" in text
 
@@ -464,6 +465,7 @@ def test_a_terminal_session_marks_each_turn(workspace):
     assert "working  Detect scan" in text
     assert "done  " in text
     assert "Type /help" not in text
+    assert "How to run this session" in text
     assert "\n  d0  completed" not in text
     assert "Findings  " in text
     assert "Severity" in text

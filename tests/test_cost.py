@@ -35,6 +35,30 @@ def test_detect_estimate_is_zero():
     assert format_usd(estimate.cost_usd, estimate.rate_known) == "0.0000"
 
 
+def test_budget_advice_scales_with_findings_and_flags_default_ceiling():
+    from silentblue.cost import format_budget_advice, recommend_budget
+
+    small = recommend_budget(source_files=20, review_files=20, finding_count=5, current_max_calls=40)
+    assert small.workers == 4
+    assert small.under_provisioned is False
+
+    huge = recommend_budget(
+        source_files=2000,
+        review_files=1500,
+        finding_count=9000,
+        current_workers=4,
+        current_max_calls=40,
+    )
+    assert huge.workers >= 16
+    assert huge.verify_calls >= 1000
+    assert huge.assess_calls > 40
+    assert huge.under_provisioned is True
+    text = "\n".join(format_budget_advice(huge))
+    assert "recommended_max_calls_verify:" in text
+    assert "budget_warning:" in text
+    assert "SILENTBLUE_MAX_CALLS" in text
+
+
 def test_assess_estimate_follows_review_list_and_d6_shape():
     estimate = estimate_spend(
         profile="assess",

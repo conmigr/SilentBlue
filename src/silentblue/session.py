@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from silentblue import __version__
 from silentblue.config import load_config
 from silentblue.dialogue import ROUTER_SYSTEM, Decision, interpret, parse_router_reply
 from silentblue.deploy import deploy_preview, open_authorization, run_deploy
+from silentblue.envfile import load_operator_env
 from silentblue.errors import SilentBlueError, UsageError
 from silentblue.layout import (
     accent,
@@ -22,6 +24,7 @@ from silentblue.layout import (
     finding_view,
     help_text,
     prompt_for,
+    session_start_guide,
     severity,
     table,
     waiting,
@@ -77,12 +80,14 @@ class Session:
         client=None,
         router: bool = False,
         human: bool | None = None,
+        fresh_open: bool = False,
     ) -> None:
         self.human = reader is None and writer is None and _terminal_human() if human is None else human
         self.repo = repo
         self.state_dir = state_dir
         self.output_dir = output_dir
         self.manifest_dir = manifest_dir
+        self.fresh_open = fresh_open
         self._echo_prompt = reader is not None or writer is not None
         self.reader = reader or (self._input if writer is None else input)
         self.writer = writer or _console_writer
@@ -96,6 +101,7 @@ class Session:
         self.report: FinalReport | None = None
         self.findings_path: Path | None = None
         self.resolved_state: Path | None = None
+        self._recommended_budget = None
         self._stop = threading.Event()
         self._live_open = False
         self._thread: threading.Thread | None = None
@@ -109,7 +115,11 @@ class Session:
             "source_files": 0,
             "files_queued": 0,
             "model_calls": 0,
+            "detail": "",
+            "inflight": 0,
+            "started_monotonic": 0.0,
         }
+        self._heartbeat: threading.Event | None = None
         raw = self.writer
 
         def locked(text: str) -> None:
@@ -127,10 +137,13 @@ class Session:
         except SilentBlueError as exc:
             self._error(exc)
             return exc.exit_code
-        self._scan("detect", retain_advisories=True)
-        if not self.human:
-            self.writer("")
-            self.writer("Type /help")
+        reused = False
+        if self.fresh_open or not self._open_existing_report():
+            self._scan("detect", retain_advisories=True, budget_advice=False)
+        else:
+            reused = True
+        self._print_start_guide(reused_report=reused)
+        self._print_budget_advice(offer_apply=True)
         while True:
             if self.human:
                 self.writer("")
@@ -232,6 +245,9 @@ class Session:
             return
         if command == "/cost":
             self._cost()
+            return
+        if command == "/budget" or command.startswith("/budget "):
+            self._budget(command)
             return
         if command == "/exclusions":
             self._exclusions()
@@ -397,7 +413,11 @@ class Session:
             self._deploy()
             return
         if pending == "verify":
-            self._verify()
+            self._begin_verify()
+            return
+        if pending == "budget-apply":
+            self._budget_apply()
+            return
 
     def _busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -410,12 +430,28 @@ class Session:
             self._scan(profile, resume=resume, osv=osv, fresh=fresh)
             return
         if self.human:
-            self.writer(working("Model review. Type /status. The prompt is ready."))
+            self.writer(working("Model review. Type /status for progress. The prompt is ready."))
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._scan,
             kwargs={"profile": profile, "resume": resume, "osv": osv, "fresh": fresh},
             name="silentblue-scan",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _begin_verify(self) -> None:
+        if self._busy():
+            self.writer("A scan is already running. Type /status.")
+            return
+        if self._echo_prompt or not self.human:
+            self._verify()
+            return
+        self.writer(working("Verify. Type /status for progress. The prompt is ready."))
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._verify,
+            name="silentblue-verify",
             daemon=True,
         )
         self._thread.start()
@@ -454,6 +490,7 @@ class Session:
         osv: bool = False,
         retain_advisories: bool = False,
         fresh: bool = False,
+        budget_advice: bool = True,
     ) -> None:
         with self._progress_lock:
             self._progress.update(
@@ -465,17 +502,24 @@ class Session:
                 source_files=0,
                 files_queued=0,
                 model_calls=0,
+                detail="",
+                inflight=0,
+                started_monotonic=time.monotonic(),
             )
         if self.human:
             label = "Model review" if profile == "assess" else "Detect scan"
             self._live(working(label))
         else:
             self.writer(profile)
+        self._start_heartbeat(label if self.human else profile)
 
         def on_status(message: str) -> None:
             shown = _stage_line(message, profile)
             if shown is None:
-                return
+                if message.startswith(("verify ", "calling ", "building ")):
+                    shown = f"  {message}"
+                else:
+                    return
             if self.human:
                 detail = shown.strip()
                 self._live(working(f"{label}  {detail}"))
@@ -486,6 +530,9 @@ class Session:
             with self._progress_lock:
                 self._progress.update(update)
                 self._progress["running"] = True
+                snap = dict(self._progress)
+            if self.human:
+                self._live(_progress_line(label, snap))
 
         try:
             result = run_scan(
@@ -512,6 +559,7 @@ class Session:
                 stop_event=self._stop,
             )
         finally:
+            self._stop_heartbeat()
             with self._progress_lock:
                 self._progress["running"] = False
             self._live_end()
@@ -521,10 +569,36 @@ class Session:
             self.findings_path = Path(result.findings_path)
             self.writer(f"report  {result.findings_path}")
             self._load_report()
+        if budget_advice and profile == "detect" and not resume:
+            self._print_budget_advice(offer_apply=True)
         if result.exit_code:
             self.writer(f"exit: {result.exit_code}")
         if self.human:
             self._finish(done(self._scan_summary()))
+
+    def _start_heartbeat(self, label: str) -> None:
+        """Refresh the live line every few seconds so a long model wait is visible."""
+
+        self._stop_heartbeat()
+        if not self.human:
+            return
+        stop = threading.Event()
+        self._heartbeat = stop
+
+        def beat() -> None:
+            while not stop.wait(5.0):
+                with self._progress_lock:
+                    if not self._progress.get("running"):
+                        return
+                    snap = dict(self._progress)
+                self._live(_progress_line(label, snap))
+
+        threading.Thread(target=beat, name="silentblue-heartbeat", daemon=True).start()
+
+    def _stop_heartbeat(self) -> None:
+        if self._heartbeat is not None:
+            self._heartbeat.set()
+            self._heartbeat = None
 
     def _error(self, exc: BaseException) -> None:
         self.writer(f"error: {exc}")
@@ -794,14 +868,23 @@ class Session:
         gaps = 0 if self.report is None else len(self.report.findings)
         snap = self._snapshot()
         if snap["running"]:
-            self.writer("scan  running")
+            kind = "verify" if snap.get("profile") == "verify" else "scan"
+            self.writer(f"{kind}  running")
             self.writer(f"profile  {snap['profile']}")
+            started = float(snap.get("started_monotonic") or 0.0)
+            if started:
+                self.writer(f"elapsed  {_format_elapsed(time.monotonic() - started)}")
             if snap["stage"]:
                 self.writer(f"stage  {snap['stage']}")
+            if snap.get("detail"):
+                self.writer(f"detail  {snap['detail']}")
+            if int(snap.get("inflight") or 0):
+                self.writer(f"in flight  {snap['inflight']}")
             self.writer(f"units  {snap['units_done']} of {snap['units_total']}")
-            self.writer(
-                f"source files  {snap['files_queued']} queued of {snap['source_files']}"
-            )
+            if snap.get("profile") != "verify":
+                self.writer(
+                    f"source files  {snap['files_queued']} queued of {snap['source_files']}"
+                )
             self.writer(f"model calls  {snap['model_calls']}")
         self.writer(f"repo  {root}")
         self.writer(f"findings  {gaps}")
@@ -837,6 +920,11 @@ class Session:
         if topic == "model":
             for line in self._route_lines():
                 self.writer(line)
+            return
+        if topic in {"pipeline", "budget", "scan", "verify", "rescan"}:
+            text = help_text("scan" if topic == "rescan" else topic)
+            if text:
+                self.writer(text)
             return
         import sys
 
@@ -929,18 +1017,247 @@ class Session:
         except SilentBlueError as exc:
             self._error(exc)
 
+    def _print_start_guide(self, *, reused_report: bool) -> None:
+        count = len(self.report.findings) if self.report is not None else 0
+        self.writer("")
+        self.writer(session_start_guide(reused_report=reused_report, finding_count=count))
+
+    def _print_budget_advice(self, *, offer_apply: bool = False) -> None:
+        from silentblue.cost import format_budget_advice, recommend_budget
+        from silentblue.runner import _apply_budget_env
+
+        try:
+            root = self.repo.expanduser().resolve()
+            config = _apply_budget_env(load_config(None, Path.cwd(), root, "detect"))
+            finding_count = len(self.report.findings) if self.report is not None else 0
+            source_files = 0
+            review_files = 0
+            if self.report is not None and self.report.metrics is not None:
+                source_files = int(getattr(self.report.metrics, "source_files", 0) or 0)
+                review_files = int(getattr(self.report.metrics, "model_paths", 0) or 0) or source_files
+            if source_files <= 0:
+                from silentblue.scope import collect_scope, is_source_path
+
+                scope = collect_scope(root, config.scope, extra_exclude_dirs={config.output.dirname})
+                source_files = sum(1 for item in scope.files if is_source_path(item.path, item.language))
+                review_files = source_files
+            advice = recommend_budget(
+                source_files=source_files,
+                review_files=review_files or source_files,
+                finding_count=finding_count,
+                max_files_per_unit=config.budgets.max_files_per_unit,
+                current_workers=config.budgets.workers,
+                current_max_calls=config.model.max_calls,
+            )
+            self._recommended_budget = advice
+            for line in format_budget_advice(advice):
+                self.writer(line)
+            if offer_apply and advice.under_provisioned and self.human and self.pending is None:
+                self.pending = "budget-apply"
+                self._ask(
+                    "Apply recommended max_calls/workers for this session now? yes/no "
+                    "(does not rewrite .env; use /budget save after yes to persist)"
+                )
+        except SilentBlueError as exc:
+            self._error(exc)
+
+    def _open_existing_report(self) -> bool:
+        """Load findings.json when present so opening run skips a full detect rescan."""
+
+        from silentblue.config import load_config
+        from silentblue.workspace import report_dir_for
+
+        try:
+            root = self.repo.expanduser().resolve()
+            load_operator_env(root, Path.cwd())
+            config = load_config(None, Path.cwd(), root, "detect")
+            path = report_dir_for(
+                root, config.output.dirname, output_dir=self.output_dir, cwd=Path.cwd()
+            ) / "findings.json"
+        except SilentBlueError:
+            return False
+        if not path.is_file():
+            return False
+        self.findings_path = path
+        self._load_report()
+        if self.report is None:
+            self.findings_path = None
+            return False
+        self.writer(f"report  {path}")
+        if self.human:
+            self._finish(done("opened existing report"))
+        return True
+
+    def _budget(self, command: str) -> None:
+        parts = command.split()
+        if len(parts) == 1:
+            self._print_budget_advice(offer_apply=True)
+            return
+        action = parts[1].lower()
+        if action == "apply":
+            self._budget_apply()
+            return
+        if action == "save":
+            self._budget_save()
+            return
+        if action == "max_calls" and len(parts) >= 3:
+            try:
+                value = int(parts[2])
+            except ValueError:
+                self.writer("Usage: /budget max_calls <number>")
+                return
+            if value < 1 or value > 10_000:
+                self.writer("max_calls must be between 1 and 10000.")
+                return
+            os.environ["SILENTBLUE_MAX_CALLS"] = str(value)
+            self.writer(f"SILENTBLUE_MAX_CALLS={value} for this session. /budget save to persist.")
+            return
+        if action == "workers" and len(parts) >= 3:
+            try:
+                value = int(parts[2])
+            except ValueError:
+                self.writer("Usage: /budget workers <number>")
+                return
+            if value < 1 or value > 32:
+                self.writer("workers must be between 1 and 32.")
+                return
+            os.environ["SILENTBLUE_WORKERS"] = str(value)
+            self.writer(f"SILENTBLUE_WORKERS={value} for this session. /budget save to persist.")
+            return
+        self.writer("Usage: /budget | /budget apply | /budget save | /budget max_calls N | /budget workers N")
+
+    def _budget_apply(self) -> None:
+        advice = self._recommended_budget
+        if advice is None:
+            self._print_budget_advice()
+            advice = self._recommended_budget
+        if advice is None:
+            self.writer("No budget recommendation available yet.")
+            return
+        needed = max(advice.assess_calls, advice.verify_calls, 1)
+        os.environ["SILENTBLUE_MAX_CALLS"] = str(needed)
+        os.environ["SILENTBLUE_WORKERS"] = str(advice.workers)
+        self.writer(
+            f"Applied for this session: SILENTBLUE_MAX_CALLS={needed}, "
+            f"SILENTBLUE_WORKERS={advice.workers}. Type /budget save to write ~/.silentblue/.env."
+        )
+
+    def _budget_save(self) -> None:
+        path = Path.home() / ".silentblue" / ".env"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+        except OSError as exc:
+            self.writer(f"Could not read {path}: {exc}")
+            return
+        updates = {
+            "SILENTBLUE_MAX_CALLS": os.environ.get("SILENTBLUE_MAX_CALLS", "").strip(),
+            "SILENTBLUE_WORKERS": os.environ.get("SILENTBLUE_WORKERS", "").strip(),
+        }
+        updates = {key: value for key, value in updates.items() if value}
+        if not updates:
+            self.writer("Nothing to save. Set /budget apply or /budget max_calls first.")
+            return
+        lines = existing.splitlines()
+        kept: list[str] = []
+        seen: set[str] = set()
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                kept.append(line)
+                continue
+            key = stripped.split("=", 1)[0].strip()
+            if key.startswith("export "):
+                key = key[len("export ") :].strip()
+            if key in updates:
+                if key not in seen:
+                    kept.append(f"{key}={updates[key]}")
+                    seen.add(key)
+                continue
+            kept.append(line)
+        for key, value in updates.items():
+            if key not in seen:
+                kept.append(f"{key}={value}")
+        text = "\n".join(kept).rstrip() + "\n"
+        try:
+            path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            self.writer(f"Could not write {path}: {exc}")
+            return
+        self.writer(f"Wrote {path}")
+
     def _verify(self) -> None:
         from silentblue.verify import run_verify
 
-        result = run_verify(
-            repo=self.repo,
-            state_dir=self.resolved_state,
-            output_dir=self.output_dir,
-            cwd=Path.cwd(),
-        )
+        label = "Verify"
+        with self._progress_lock:
+            self._progress.update(
+                running=True,
+                profile="verify",
+                stage="verify",
+                units_done=0,
+                units_total=0,
+                source_files=0,
+                files_queued=0,
+                model_calls=0,
+                detail="",
+                inflight=0,
+                started_monotonic=time.monotonic(),
+            )
+        if self.human:
+            self._live(working(label))
+        else:
+            self.writer("verify")
+        self._start_heartbeat(label)
+
+        def on_status(message: str) -> None:
+            if self.human:
+                with self._progress_lock:
+                    snap = dict(self._progress)
+                self._live(_progress_line(label, {**snap, "detail": message}))
+                return
+            self.writer(f"  {message}")
+
+        def on_progress(update: dict) -> None:
+            with self._progress_lock:
+                self._progress.update(update)
+                self._progress["running"] = True
+                snap = dict(self._progress)
+            if self.human:
+                self._live(_progress_line(label, snap))
+
+        try:
+            result = run_verify(
+                repo=self.repo,
+                state_dir=self.resolved_state,
+                output_dir=self.output_dir,
+                cwd=Path.cwd(),
+                on_status=on_status,
+                on_progress=on_progress,
+                on_usage=lambda reply, provider, model, failure="": self.ledger.add(
+                    "assess",
+                    reply,
+                    provider,
+                    model,
+                    failure,
+                ),
+                stop_event=self._stop,
+            )
+        finally:
+            self._stop_heartbeat()
+            with self._progress_lock:
+                self._progress["running"] = False
+            self._live_end()
+        self.ledger.note_scan("assess")
         self.writer(result.message)
         if result.findings_path:
+            self.findings_path = Path(result.findings_path)
+            self.writer(f"report  {result.findings_path}")
             self._load_report()
+        if result.exit_code:
+            self.writer(f"exit: {result.exit_code}")
+        if self.human:
+            self._finish(done(result.message.split(";", 1)[0].strip() if result.message else "verify finished"))
 
     def _triage_list(self) -> None:
         from silentblue.triage import active_disposition
@@ -1313,6 +1630,7 @@ def run_session(
     client=None,
     router: bool = False,
     human: bool | None = None,
+    fresh_open: bool = False,
 ) -> int:
     """Open a session. The reader and writer default to the terminal."""
 
@@ -1326,6 +1644,7 @@ def run_session(
         client=client,
         router=router,
         human=human,
+        fresh_open=fresh_open,
     ).run()
 
 
@@ -1343,10 +1662,47 @@ def _stage_line(message: str, profile: str) -> str | None:
         return message
     stage, outcome = parts[1], parts[2]
     if outcome == "started":
-        if profile != "assess":
+        if profile not in {"assess", "verify"} and stage != "verify":
             return None
         outcome = "running"
     return f"  {stage}  {outcome}"
+
+
+def _progress_line(label: str, snap: dict) -> str:
+    """One live working line from the current progress snapshot."""
+
+    stage = str(snap.get("stage") or "").strip()
+    detail = str(snap.get("detail") or "").strip()
+    done = int(snap.get("units_done") or 0)
+    total = int(snap.get("units_total") or 0)
+    calls = int(snap.get("model_calls") or 0)
+    inflight = int(snap.get("inflight") or 0)
+    started = float(snap.get("started_monotonic") or 0.0)
+    parts = [label]
+    if started:
+        parts.append(_format_elapsed(time.monotonic() - started))
+    if stage:
+        parts.append(stage)
+    if detail:
+        parts.append(detail)
+    elif total:
+        parts.append(f"{done}/{total}")
+    if inflight:
+        parts.append(f"in-flight {inflight}")
+    if calls:
+        parts.append(f"calls {calls}")
+    return working("  ".join(parts))
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    minutes, sec = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{sec:02d}s"
+    if minutes:
+        return f"{minutes}m{sec:02d}s"
+    return f"{sec}s"
 
 
 def _model_identity(client: object) -> tuple[str, str]:

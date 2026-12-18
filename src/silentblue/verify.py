@@ -182,14 +182,32 @@ def verify_findings(
     split_indices: set[int] = set()
     partial = False
 
+    cluster_jobs = [
+        (cid, indices)
+        for cid, indices in sorted(by_cluster.items(), key=lambda pair: (-len(pair[1]), pair[0]))
+        if len(indices) >= _CLUSTER_MIN
+    ]
+    _note_verify_progress(
+        ctx,
+        stage="verify clusters",
+        done=0,
+        total=max(len(cluster_jobs), 1),
+        detail=f"0/{len(cluster_jobs)} clusters",
+    )
+
     # Pass 1: high-volume cluster triage.
-    for cid, indices in sorted(by_cluster.items(), key=lambda pair: (-len(pair[1]), pair[0])):
-        if len(indices) < _CLUSTER_MIN:
-            continue
+    for job_index, (cid, indices) in enumerate(cluster_jobs, start=1):
         if ctx.should_stop():
             partial = True
             break
         clusters_evaluated += 1
+        _note_verify_progress(
+            ctx,
+            stage="verify clusters",
+            done=job_index - 1,
+            total=len(cluster_jobs),
+            detail=f"cluster {job_index}/{len(cluster_jobs)} ({len(indices)} findings)",
+        )
         sample_idxs = _sample_cluster(indices, by_id, _CLUSTER_SAMPLE)
         record, decision = _verify_cluster(
             root,
@@ -207,6 +225,13 @@ def verify_findings(
             bulk_triaged += len(indices)
         else:
             split_indices.update(indices)
+        _note_verify_progress(
+            ctx,
+            stage="verify clusters",
+            done=job_index,
+            total=len(cluster_jobs),
+            detail=f"cluster {job_index}/{len(cluster_jobs)} {decision}",
+        )
 
     # Pass 2: individual first-party rows + latent audit + split leftovers.
     queue: list[tuple[int, int]] = []
@@ -218,6 +243,14 @@ def verify_findings(
         queue.append((_queue_rank(item), idx))
     queue.sort()
     target_indices = [idx for _rank, idx in queue]
+    individual_done = 0
+    _note_verify_progress(
+        ctx,
+        stage="verify findings",
+        done=0,
+        total=max(len(target_indices), 1),
+        detail=f"0/{len(target_indices)} findings",
+    )
 
     def worker(idx: int) -> tuple[int, Finding | None, bool]:
         if ctx.should_stop():
@@ -230,6 +263,19 @@ def verify_findings(
             partial = True
         if updated is not None:
             by_id[idx] = updated
+        individual_done += 1
+        finding = by_id.get(idx)
+        label = f"{finding.file}:{finding.line}" if finding is not None else f"#{idx}"
+        step = max(1, len(target_indices) // 20) if target_indices else 1
+        announce = individual_done == 1 or individual_done == len(target_indices) or individual_done % step == 0
+        _note_verify_progress(
+            ctx,
+            stage="verify findings",
+            done=individual_done,
+            total=len(target_indices),
+            detail=f"{individual_done}/{len(target_indices)}  {label}",
+            announce=announce,
+        )
 
     if any(by_id[idx].verification is None for idx in target_indices) and ctx.should_stop():
         partial = True
@@ -244,7 +290,36 @@ def verify_findings(
         bulk_triaged=bulk_triaged,
         calls=max(0, ctx.model_calls - calls_before),
     )
+    _note_verify_progress(
+        ctx,
+        stage="verify done",
+        done=summary.reviewed,
+        total=max(len(items), 1),
+        detail=f"{summary.status}  {summary.reviewed} reviewed  {summary.calls} calls",
+    )
     return final, summary
+
+
+def _note_verify_progress(
+    ctx: StageContext,
+    *,
+    stage: str,
+    done: int,
+    total: int,
+    detail: str = "",
+    announce: bool = True,
+) -> None:
+    """Publish verify progress for /status and the session live line."""
+
+    ctx.note_progress(
+        stage=stage,
+        units_done=done,
+        units_total=total,
+        model_calls=ctx.model_calls,
+        detail=detail,
+    )
+    if announce and detail:
+        ctx.note_status(f"verify {detail}")
 
 
 def build_packet(
@@ -320,6 +395,10 @@ def run_verify(
     cwd: Path | None = None,
     formats: set[str] | list[str] | None = None,
     client: ModelClient | None = None,
+    on_status=None,
+    on_progress=None,
+    on_usage=None,
+    stop_event=None,
 ) -> VerifyResult:
     """Verify an existing ``findings.json`` and rewrite reports with verification output."""
 
@@ -364,6 +443,12 @@ def run_verify(
         ctx.state_dir = state_root
         ctx.output_dir = output_dir
         ctx.cwd = work
+        ctx.on_status = on_status
+        ctx.on_progress = on_progress
+        ctx.on_usage = on_usage
+        ctx.stop_event = stop_event
+        if on_status is not None:
+            on_status(f"verify start  {len(report.findings)} findings")
         verified_findings, summary = verify_findings(
             root,
             list(report.findings),
@@ -529,6 +614,9 @@ def _verify_cluster(
         cluster_json=json.dumps(cluster_meta, indent=2),
         samples_packet="\n\n".join(blocks),
     )
+    ctx.note_status(
+        f"cluster {cluster_id}  {len(indices)} findings  sample {len(sample_idxs)}"
+    )
     raw = ctx.complete(system, user)
     if raw is None:
         return None, "split_required"
@@ -575,9 +663,15 @@ def _verify_one(
     shown: set[tuple[str, int]] = set()
     draft: VerifyFindingDraft | None = None
     legacy_keep = False
+    where = f"{finding.file}:{finding.line}"
     for hop in range(_MAX_HOPS + 1):
         if ctx.should_stop():
             return None, True
+        ctx.note_progress(
+            detail=f"building packet  {where}" + (f"  hop {hop}" if hop else ""),
+            model_calls=ctx.model_calls,
+        )
+        ctx.note_status(f"building packet  {where}" + (f"  hop {hop}" if hop else ""))
         packet, shown = build_packet(
             repo,
             finding,
