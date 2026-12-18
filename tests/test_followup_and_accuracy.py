@@ -626,7 +626,7 @@ def test_repair_parts_keeps_english_sentences_out_of_code_blocks_and_renders_cle
     )
     html = render_html(report)
     md = render_markdown(report)
-    assert "<strong>Remediation:</strong> If this token was pushed" in html
+    assert "class='label'>Remediation:</span><span class='value'>If this token was pushed" in html
     assert "<pre><code>api_key = os.environ[&#x27;SERVICE_API_KEY&#x27;]" in html
     assert "Latent:" not in html
     assert "| **Finding #** | **Severity** | **CVSS** | **Rule** | **Title** |" in md

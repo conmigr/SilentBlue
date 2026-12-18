@@ -59,18 +59,18 @@ def test_html_escapes_text_and_states_the_cost():
     assert "The estimated cost is 0.0000 USD." in html
     assert "SilentBlue sample Assessment" in html
     assert "sam-1" in html
-    assert "<strong>Reference:</strong> app.py:2" in html
-    assert "<strong>Title:</strong>" in html
-    assert "<strong>Severity:</strong>" in html
+    assert "class='label'>Reference:</span><span class='value'>app.py:2</span>" in html
+    assert "class='label'>Title:</span>" in html
+    assert "class='label'>Severity:</span>" in html
     assert "was recorded on" not in html
     assert "#a16207" not in html
     assert "table.index" in html or "class='index'" in html
     assert "white-space: nowrap" in html
-    assert "<strong>Description:</strong>" in html
-    assert "<strong>Why it matters:</strong>" in html
-    assert "<strong>Impact:</strong>" in html
-    assert "<strong>Evidence:</strong>" in html
-    assert "<strong>Remediation:</strong>" in html
+    assert "class='label'>Description:</span>" in html
+    assert "class='label'>Why it matters:</span>" in html
+    assert "class='label'>Impact:</span>" in html
+    assert "class='label'>Evidence:</span>" in html
+    assert "class='label'>Remediation:</span>" in html
     assert "#4f7db0" in html
     assert "#e8f0f7" in html
     assert "SilentBlue version 0.5.0 Assessment 2026-11-18" in html
@@ -88,11 +88,11 @@ def test_markdown_uses_labeled_findings():
     assert "| **Finding #** | **Severity** | **CVSS** | **Rule** | **Title** |" in markdown
     assert "was recorded on" not in markdown.split("## Summary")[0]
     assert "## Record" in markdown
-    assert "**Description:** The query is assembled." in markdown
+    assert "**Description:**\n\nThe query is assembled." in markdown
     assert "**Why it matters:**" in markdown
     assert "**Impact:**" in markdown
     assert "```app.py\nconn.execute" in markdown
-    assert "**Remediation:** Use a bound parameter." in markdown
+    assert "**Remediation:**\n\nUse a bound parameter." in markdown
     assert "SilentBlue version 0.5.0 Assessment 2026-11-18" in markdown
     assert "Findings are candidates" not in markdown
 
