@@ -25,6 +25,19 @@ Silent Blue never writes reports, threat models, remediation cases, or run manif
 
 Override the base `./scans` directory with `--output-dir <dir>` on the command line or `SILENTBLUE_OUTPUT_DIR=<dir>` in `.env`. If two different repositories share the same folder name, Silent Blue automatically separates the second workspace as `scans/<name>-<hash>/`.
 
+## Opening `run` and when to rescan
+
+`run` loads an existing `scans/<repo>/security-scan/findings.json` when present and skips the opening detect. That is intentional so you can apply budget and run `/verify` or `/scan assess osv` without waiting on another full tree walk. Opening also prints a short **How to run this session** guide and budget recommendations.
+
+Ask `what does a rescan do?` or type `/help scan` for the full explanation. In short:
+
+- Opening reuse is not a rescan; it only loads the last report.
+- `/scan` runs detect again (may keep prior advisories when packages still match).
+- `/scan fresh` discards detect checkpoints and rebuilds from the tree.
+- Prefer `/verify` or `/scan assess osv` when the code did not change and you only need a deeper pass.
+
+Force an opening detect from the CLI with `python -m silentblue run --repo C:\path\to\repo --fresh`.
+
 ## Old findings remain or you want a clean rescan
 
 When you fix a line, delete a file, or update Silent Blue, follow-up scans automatically evict stale carried findings and invalidate outdated checkpoints (via live source-line matching and `ruleset_digest`). Earlier timestamped `*_report.*` files are moved into `scans/<repo>/security-scan/history/` so `latest.html` and `latest.md` always reflect the newest run.
@@ -37,6 +50,21 @@ When you want to force a clean slate explicitly:
 - **Delete all generated reports, history, remediation cases, manifests, and checkpoints for a repository:**
   - Command line: `python -m silentblue clean --repo C:\path\to\repo` (keeps `threat-model.json` unless `--all` is passed).
   - Session: `/clean`.
+
+## Budget warnings and call ceilings
+
+`SILENTBLUE_MAX_CALLS` caps model round-trips for assess and for verify (they share the ceiling). `SILENTBLUE_WORKERS` is parallel review units. Defaults (often 4 workers / 40 calls) are a safety ceiling, not a promise to cover every finding.
+
+After open or `estimate`, Silent Blue prints `recommended_workers`, `recommended_max_calls_assess`, and `recommended_max_calls_verify`. A `budget_warning` means the current ceilings are too small for a full assess+verify on that repository.
+
+Inside `run`:
+
+- Answer `yes` when asked to apply recommendations, or type `/budget apply`.
+- Or set one value: `/budget max_calls 2500`, `/budget workers 16`.
+- `/budget save` writes the current process values to `~/.silentblue/.env` for later sessions.
+- Editing `.env` alone does not change an already-open session; apply in-session, or quit and start `run` again after save.
+
+Ask `how does budget work?` or type `/help budget` for the same explanation. For thousands of findings, apply budget then prefer `/verify` so calls go to findings instead of another detect.
 
 ## Backup or extra requirements files were skipped
 
@@ -55,6 +83,7 @@ If `certifi` is installed for that Python and its file sits outside the reposito
 ## Second-layer verification (`verify`) and custom prompts
 
 - **Verification skipped or budget stopped:** `detect` skips verification unless `--verify` or `SILENTBLUE_VERIFY=on` is set (keeping `detect` at 0 model calls). `assess` runs verification automatically (`verify: auto`). Use `--no-verify` to opt out for a run, or set `SILENTBLUE_VERIFY_PROVIDER` and `SILENTBLUE_VERIFY_MODEL` to route verification to a stronger model than D4.
+- **Verify looks idle:** Progress used to appear only after the whole worker pool finished; it now streams as each finding completes, shows `building packet` / `calling model` / in-flight counts, and refreshes elapsed time every few seconds. Type `/status` for the same counters. If an old session has been silent for a long time, stop it (`/quit` or Ctrl+C) and start a new `run` with this build before `/verify` again.
 - **Custom prompt override rejected:** `SILENTBLUE_PROMPTS_DIR` must point to a real directory outside the repository being scanned (symlinks and in-repo paths are refused). Editing an override updates `ruleset_digest` so stale checkpoints are not reused.
 
 ## OSV could not be reached
@@ -71,15 +100,19 @@ A version range is sent only when an active lockfile resolves it. `node_modules`
 
 ## OSV rows are gone
 
-`show osv findings` reads the latest `scans/<repo>/security-scan/findings.json`. Restarting `run` keeps the advisory rows when the tool version, `ruleset_digest`, and resolved packages still match the last query. The scan message says they were kept.
+`show osv findings` reads the latest `scans/<repo>/security-scan/findings.json`. Restarting `run` reuses that file when present (no opening detect). When an opening detect does run, it keeps advisory rows when the tool version, `ruleset_digest`, and resolved packages still match the last query, and the scan message says they were kept.
 
 `/scan` or `/scan assess` without `osv` replaces `findings.json` and drops the rows. `/scan resume` does not query OSV and does not keep the rows. Earlier timestamped Markdown, HTML, SARIF, and PDF files are archived in `scans/<repo>/security-scan/history/`.
 
 Type `/scan osv` and then `yes` to query again.
 
+## Help topics and how-it-works questions
+
+`/help` is short. Topic help adds a **How it works** section: `/help scan`, `/help budget`, `/help model`, `/help verify`, `/help findings`. Plain-language questions map to the same text: `how does the model work?`, `how is the model used?`, `how does budget work?`, `what does a rescan do?`, `explain verify`. `what model am I using?` is separate and only names the configured route.
+
 ## Which model is configured
 
-Inside `run`, ask `what model am I using?`. `/status` and `python -m silentblue doctor` print the same route. None of these call the model.
+Inside `run`, ask `what model am I using?`. `/status` and `python -m silentblue doctor` print the same route. None of these call the model. Ask `how does the model work?` when you want detect vs assess vs verify, not the provider name.
 
 `Provider` and `Model` are the values the next assess call will send. An unset `SILENTBLUE_MODEL` shows that provider's default. `Endpoint` is the full URL. For Gemini that URL ends in `/openai/chat/completions`. Flash uses the same URL. Set `SILENTBLUE_MODEL` to the Flash id and leave `SILENTBLUE_BASE_URL` unset. The Google SDK root is a different request, and this client does not send it.
 
@@ -88,6 +121,8 @@ Inside `run`, ask `what model am I using?`. `/status` and `python -m silentblue 
 ## Assess did not run
 
 `python -m silentblue setup` prints `assess key: absent` until `SILENTBLUE_API_KEY` is set in an env file outside the repository. `SILENTBLUE_PROVIDER` is `openai`, `anthropic`, `grok`, or `gemini`.
+
+See [Budget warnings and call ceilings](#budget-warnings-and-call-ceilings) when the estimate or open print looks under-provisioned.
 
 Exit 2 means the run was refused before a report. Exit 1 with `assessment degraded` means the report was written and a model call failed. The finish line names the failure: `credential`, `unreachable`, `endpoint error`, or `empty reply`. `model endpoint rejected the credential` is the key. `model endpoint was unreachable` is the network or `SILENTBLUE_BASE_URL`.
 
@@ -113,7 +148,7 @@ A draft lives in `scans/<repo>/security-scan/threat-model.json` outside the repo
 
 Initialized git submodules under the repository root are walked with the tree. Paths declared in `.gitmodules` that are missing or empty show as `submodule_uninitialized` / `submodule_empty` under `/exclusions`. Silent Blue does not clone those checkouts or leave the scanned root.
 
-`/skills` lists the procedures shipped with the harness. `/skill detect` prints one procedure. `/prompts` lists the versioned prompt templates and `/prompt verify-finding` prints one. `/verify` runs the second-layer verification pass after showing the cost estimate and asking `yes`/`no`. The session does not run the steps by itself. `/triage` lists decisions you have already recorded. `/triage assign` names an owner. `/triage accept` stores an accepted risk outside the repository until the date you give. `/triage confirm` is only for a `hardcoded-secret` on a test path.
+`/skills` lists the procedures shipped with the harness. `/skill detect` prints one procedure. `/prompts` lists the versioned prompt templates and `/prompt verify-finding` prints one. `/verify` runs the second-layer verification pass after showing the cost estimate and asking `yes`/`no` (ask `explain verify` or `/help verify` for how it spends the shared call budget). The session does not run the steps by itself. `/triage` lists decisions you have already recorded. `/triage assign` names an owner. `/triage accept` stores an accepted risk outside the repository until the date you give. `/triage confirm` is only for a `hardcoded-secret` on a test path.
 
 A detect report includes a coverage ledger. Saturated means every in-scope file was checked or has a skip reason. An assess review has a second ledger. Unread paths leave model coverage unsaturated and the title Partial.
 

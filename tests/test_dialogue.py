@@ -12,9 +12,33 @@ def test_a_model_question_names_the_route_and_leaves_the_threat_model():
     assert threat.action == "tool" and threat.command == "/model"
 
 
+def test_how_the_model_works_explains_the_pipeline():
+    pipeline = interpret("How does the model work?")
+    used = interpret("how is the model used")
+    assess = interpret("explain assess")
+    assert pipeline.action == "say" and pipeline.reason == "pipeline"
+    assert used.action == "say" and used.reason == "pipeline"
+    assert assess.action == "say" and assess.reason == "pipeline"
+
+
+def test_budget_and_rescan_questions_explain_instead_of_running():
+    budget = interpret("How does budget work?")
+    rescan = interpret("What does a rescan do?")
+    verify = interpret("explain verify")
+    show = interpret("show budget")
+    assert budget.action == "say" and budget.reason == "budget"
+    assert rescan.action == "say" and rescan.reason == "scan"
+    assert verify.action == "say" and verify.reason == "verify"
+    assert show.action == "tool" and show.command == "/budget"
+
+
 def test_a_router_can_ask_for_the_model_route():
     decision = parse_router_reply('{"action":"say","topic":"model"}')
     assert decision.action == "say" and decision.reason == "model"
+    pipeline = parse_router_reply('{"action":"say","topic":"pipeline"}')
+    assert pipeline.action == "say" and pipeline.reason == "pipeline"
+    budget = parse_router_reply('{"action":"say","topic":"budget"}')
+    assert budget.action == "say" and budget.reason == "budget"
 
 
 def test_a_ca_question_is_answered_instead_of_scanned():
@@ -111,9 +135,11 @@ def test_a_router_reply_cannot_name_an_unknown_command():
 def test_help_topics_are_tools():
     scan = interpret("/help scan")
     findings = interpret("/help findings")
+    budget = interpret("/help budget")
     unknown = interpret("/help wipe")
     assert scan.action == "tool" and scan.command == "/help scan"
     assert findings.action == "tool" and findings.command == "/help findings"
+    assert budget.action == "tool" and budget.command == "/help budget"
     assert unknown.action == "refuse" and unknown.reason == "tool"
 
 

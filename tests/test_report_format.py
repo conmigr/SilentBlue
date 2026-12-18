@@ -12,9 +12,11 @@ from silentblue.models import (
     FinalReport,
     Finding,
     Metrics,
+    VerificationRecord,
+    VerificationRef,
 )
 from silentblue.reach import NO_SAFE_PATCH, apply_reach
-from silentblue.reading import render_html, render_markdown
+from silentblue.reading import render_html, render_markdown, render_pdf
 from silentblue.titles import specific_title
 
 _LAYOUT = Path(__file__).resolve().parents[1] / "src" / "silentblue" / "profiles" / "report.yaml"
@@ -213,9 +215,61 @@ def test_remediation_code_uses_the_evidence_color():
         dropped=[],
     )
     html = render_html(report)
-    assert "<strong>Title:</strong>" in html
-    assert "<strong>CVSS:</strong> none" in html
+    assert "class='label'>Title:</span>" in html
+    assert "class='value'>none</span>" in html
     assert "SELECT ?" in html
     assert "<pre><code>" in html
-    assert html.index("<strong>Remediation:</strong>") < html.index("SELECT ?")
+    assert html.index("class='label'>Remediation:</span>") < html.index("SELECT ?")
     assert "#e8f0f7" in html
+    assert "id='sam-1'" in html
+    assert "<a href='#sam-1'>sam-1</a>" in html
+
+
+def test_verification_and_fields_render_cleanly():
+    report = FinalReport(
+        version="0.9.6",
+        repo_name="sample",
+        profile="assess",
+        stop_after="d9",
+        generated_at="2026-12-01T00:00:00Z",
+        summary="One gap.",
+        stages={"d9": "completed"},
+        metrics=Metrics(
+            files=1,
+            bytes=8,
+            languages={"python": 1},
+            primary_language="python",
+            manifests=[],
+            control_hints=[],
+            findings=1,
+            dropped=0,
+        ),
+        findings=[
+            _finding(
+                case_id="sb1_" + "cd" * 16,
+                number=1,
+                description="The query is assembled from request input without binding.",
+                verification=VerificationRecord(
+                    verdict="confirmed_actionable",
+                    priority="P1",
+                    rationale="Caller input reaches the sink without parameterization.",
+                    evidence_refs=[VerificationRef(file="app.py", line=2, note="execute")],
+                ),
+            )
+        ],
+        dropped=[],
+    )
+    html = render_html(report)
+    assert "class='panel'" in html
+    assert "class='label'>Verdict:</span>" in html
+    assert "confirmed_actionable" in html
+    assert "class='label'>Rationale:</span>" in html
+    assert "class='label'>Priority:</span>" in html
+    assert "class='field inline'" in html
+    assert "class='field stack'" in html
+    markdown = render_markdown(report)
+    assert "**Verification**" in markdown
+    assert "- **Verdict:** confirmed_actionable" in markdown
+    assert "- **Priority:** P1" in markdown
+    pdf = render_pdf(report)
+    assert pdf.startswith(b"%PDF")

@@ -51,6 +51,9 @@ _COMMANDS = frozenset(
         "/clean",
         "/deploy",
         "/cost",
+        "/budget",
+        "/budget apply",
+        "/budget save",
         "/exclusions",
         "/skills",
         "/prompts",
@@ -126,6 +129,10 @@ _PHRASES: tuple[tuple[str, str], ...] = (
     ("show cost", "/cost"),
     ("session cost", "/cost"),
     ("show session cost", "/cost"),
+    ("budget", "/budget"),
+    ("show budget", "/budget"),
+    ("apply budget", "/budget apply"),
+    ("save budget", "/budget save"),
     ("exclusions", "/exclusions"),
     ("show exclusions", "/exclusions"),
     ("list exclusions", "/exclusions"),
@@ -244,7 +251,7 @@ def parse_router_reply(text: str) -> Decision:
         return Decision("refuse", reason="mission")
     if action == "say":
         topic = str(data.get("topic") or "").strip().lower()
-        if topic not in {"ca", "osv", "model"}:
+        if topic not in _EXPLAIN_TOPICS:
             return Decision("none")
         return Decision("say", reason=topic)
     if action == "ask":
@@ -260,28 +267,62 @@ def parse_router_reply(text: str) -> Decision:
     return Decision("tool", command=command, confirm=_confirms(command))
 
 
+_EXPLAIN_TOPICS = frozenset({"ca", "osv", "model", "pipeline", "budget", "scan", "verify"})
+
+
 def _explain_topic(content: str) -> str:
-    """Return ca or osv when the sentence asks about that check. A scan command stays a command."""
+    """Return an explain topic when the sentence asks how something works. Commands stay commands."""
 
     tokens = content.split()
     if not tokens:
         return ""
-    asking = any(_near(token, word) for token in tokens for word in ("why", "what", "explain", "where"))
-    how = any(_near(token, "how") for token in tokens)
+    # Keep short question words exact — _near("show","how") would steal "show model".
+    asking = any(token in {"why", "what", "where"} for token in tokens) or any(
+        _near(token, "explain") for token in tokens
+    )
+    how = "how" in tokens
     trouble = any(
         _near(token, word) for token in tokens for word in ("missing", "fail", "failed", "broken", "error")
     )
-    ca = any(token in {"ca", "cert", "certs"} or _near(token, "bundle") or _near(token, "certificate") for token in tokens)
-    osv = any(token in {"osv", "osvs"} or token.startswith("advis") for token in tokens)
-    if not ca and not osv:
-        return ""
-    if how and not asking and not trouble and not ca:
-        return ""
     if not asking and not how and not trouble:
         return ""
+    ca = any(
+        token in {"ca", "cert", "certs"} or _near(token, "bundle") or _near(token, "certificate")
+        for token in tokens
+    )
+    osv = any(token in {"osv", "osvs"} or token.startswith("advis") for token in tokens)
     if ca:
         return "ca"
-    return "osv"
+    if osv:
+        if how and not asking and not trouble:
+            return ""
+        return "osv"
+    budget = any(_near(token, "budget") for token in tokens) or any(
+        token in {"max_calls", "workers", "ceiling", "ceilings"} for token in tokens
+    )
+    if budget:
+        return "budget"
+    verify = any(_near(token, word) for token in tokens for word in ("verify", "verification"))
+    if verify:
+        return "verify"
+    scan = any(
+        _near(token, word) for token in tokens for word in ("scan", "rescan", "detect", "fresh")
+    )
+    if scan:
+        return "scan"
+    pipeline = any(_near(token, word) for token in tokens for word in ("pipeline", "assess", "llm"))
+    model_word = any(_near(token, "model") for token in tokens) or any(token == "ai" for token in tokens)
+    using = any(
+        _near(token, word) for token in tokens for word in ("using", "configured", "which")
+    )
+    usage = any(
+        _near(token, word) for token in tokens for word in ("work", "works", "used", "use", "usage")
+    )
+    if pipeline or (model_word and (usage or how or (asking and not using))):
+        if model_word and using and asking and not usage and not how:
+            return ""
+        return "pipeline"
+    return ""
 
 
 def _model_topic(content: str) -> bool:
@@ -311,7 +352,7 @@ def _slash(raw: str, lowered: str) -> Decision | None:
         return Decision("tool", command=lowered)
     if lowered == "/help" or lowered.startswith("/help "):
         topic = lowered[5:].strip()
-        if topic in {"", "scan", "findings", "model"}:
+        if topic in {"", "scan", "rescan", "findings", "model", "pipeline", "budget", "verify"}:
             return Decision("tool", command="/help" if not topic else f"/help {topic}")
         return Decision("refuse", reason="tool")
     if lowered.startswith("/skill "):
@@ -323,6 +364,13 @@ def _slash(raw: str, lowered: str) -> Decision | None:
         name = lowered.split(None, 1)[1].strip().replace("_", "-")
         if _SKILL_NAME.fullmatch(name):
             return Decision("tool", command=f"/prompt {name}")
+        return Decision("refuse", reason="tool")
+    if lowered.startswith("/budget "):
+        parts = lowered.split()
+        if len(parts) == 2 and parts[1] in {"apply", "save"}:
+            return Decision("tool", command=f"/budget {parts[1]}")
+        if len(parts) == 3 and parts[1] in {"max_calls", "workers"} and parts[2].isdigit():
+            return Decision("tool", command=f"/budget {parts[1]} {parts[2]}")
         return Decision("refuse", reason="tool")
     if lowered.startswith("/triage accept "):
         match = _TRIAGE_ACCEPT.match(" ".join(raw.split()))
@@ -509,7 +557,7 @@ def _allowed(command: str) -> bool:
         return True
     if command == "/help" or command.startswith("/help "):
         topic = command[5:].strip()
-        return topic in {"", "scan", "findings", "model"}
+        return topic in {"", "scan", "rescan", "findings", "model", "pipeline", "budget", "verify"}
     if command.startswith("/skill "):
         name = command.split(None, 1)[1].strip()
         return _SKILL_NAME.fullmatch(name) is not None

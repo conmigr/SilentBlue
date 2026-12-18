@@ -345,12 +345,11 @@ def run_d6(state: RunState, ctx: StageContext) -> RunState:
 
 
 def _map_work(ctx: StageContext, items: list, worker):
-    """Run items on the worker pool. A stop or a full budget starts no further item."""
+    """Yield each worker result as it finishes. A stop or a full budget starts no further item."""
 
     if not items:
-        return []
+        return
     workers = max(1, min(ctx.config.budgets.workers, len(items)))
-    results = []
     remaining = iter(items)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         in_flight = {}
@@ -372,9 +371,8 @@ def _map_work(ctx: StageContext, items: list, worker):
             finished, _pending = wait(set(in_flight), return_when=FIRST_COMPLETED)
             for future in finished:
                 in_flight.pop(future, None)
-                results.append(future.result())
+                yield future.result()
                 submit_next()
-    return results
 
 
 def _review_unit(

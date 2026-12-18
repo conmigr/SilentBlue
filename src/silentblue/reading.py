@@ -186,14 +186,27 @@ table {{ border-collapse: collapse; width: 100%; margin: 0.6rem 0 1.2rem; }}
 th, td {{ text-align: left; padding: 0.35rem 0.6rem; border-bottom: 1px solid #e7e5e4; vertical-align: top; }}
 th {{ font-weight: 700; color: {bar}; }}
 {nowrap_rule}
-.finding {{ border: 1px solid #e7e5e4; border-left: 4px solid {bar}; padding: 1rem 1.2rem; margin: 1rem 0; }}
+.finding {{ border: 1px solid #e7e5e4; border-left: 4px solid {bar}; padding: 1rem 1.2rem; margin: 1rem 0; scroll-margin-top: 1rem; }}
+.finding h3 {{ margin: 0 0 0.6rem; }}
+.field {{ margin: 0.35rem 0; line-height: 1.45; }}
+.field .label {{ font-weight: 700; }}
+.field.inline .value {{ margin-left: 0.25rem; }}
+.field.stack .label {{ display: block; margin-bottom: 0.15rem; }}
+.field.stack .value {{ display: block; white-space: pre-wrap; }}
+.panel {{ margin: 0.75rem 0; padding: 0.65rem 0.8rem; background: #fafaf9; border-left: 3px solid {bar}; }}
+.panel h4 {{ margin: 0 0 0.45rem; color: {bar}; font-size: 1rem; }}
+.panel .field {{ margin: 0.3rem 0; }}
+.repair {{ margin: 0.75rem 0; }}
+.repair .label {{ font-weight: 700; display: block; margin-bottom: 0.25rem; }}
+.repair .value {{ display: block; white-space: pre-wrap; margin-bottom: 0.4rem; }}
+table.index a {{ color: {bar}; text-decoration: underline; font-weight: 700; }}
 strong {{ font-weight: 700; }}
-pre {{ white-space: pre-wrap; background: {code_bg}; border-left: 3px solid {bar}; padding: 0.7rem 0.8rem; font-family: ui-monospace, Consolas, monospace; }}
+pre {{ white-space: pre-wrap; background: {code_bg}; border-left: 3px solid {bar}; padding: 0.7rem 0.8rem; font-family: ui-monospace, Consolas, monospace; margin: 0.4rem 0 0; }}
 .footer {{ position: fixed; bottom: 0; left: 0; right: 0; padding: 0.4rem 2rem; background: #fff; color: {bar}; border-top: 1px solid {code_bg}; font-size: 12px; }}
 @media print {{
   body {{ margin: 0.6in; margin-bottom: 0.8in; }}
   .finding {{ break-inside: avoid; }}
-  a {{ color: inherit; text-decoration: none; }}
+  a {{ color: inherit; text-decoration: underline; }}
   .footer {{ position: fixed; bottom: 0; }}
 }}
 </style>
@@ -260,7 +273,12 @@ def _document(report: FinalReport) -> list[_Block]:
     blocks.append(_Block("h2", "Index"))
     product_count = len(active_product)
     idx_noun = "finding" if product_count == 1 else "findings"
-    blocks.append(_Block("p", f"The index lists {product_count} {idx_noun}."))
+    blocks.append(
+        _Block(
+            "p",
+            f"The index lists {product_count} {idx_noun}. In HTML, each Finding # links to that finding below.",
+        )
+    )
     if active_product:
         blocks.append(_Block("table", text="index", rows=_index_rows(report, active_product)))
     blocks.append(_Block("h2", "Findings"))
@@ -373,20 +391,7 @@ def _finding_blocks(repo_name: str, number: int, finding: Finding) -> list[_Bloc
     if finding.role:
         blocks.append(_Block("field", "Role", body=finding.role))
     if finding.verification is not None:
-        v = finding.verification
-        parts = [v.verdict]
-        if v.priority and v.priority != "none":
-            parts.append(f"priority {v.priority}")
-        if v.suggested_rule_id and v.suggested_rule_id != finding.rule_id:
-            parts.append(f"suggested rule {v.suggested_rule_id}")
-        if v.via_cluster:
-            parts.append(f"via cluster {v.via_cluster}")
-        line_text = "; ".join(parts)
-        if v.rationale:
-            line_text += f". {v.rationale}"
-        if v.adjacent_risk:
-            line_text += f" Adjacent risk: {v.adjacent_risk}"
-        blocks.append(_Block("field", "Verification", body=line_text))
+        blocks.append(_verification_panel(finding))
     if finding.owner_confirm == "recorded":
         blocks.append(
             _Block("field", "Owner", body="The owner confirmed this test secret. The line hash still matches.")
@@ -429,6 +434,59 @@ def _finding_blocks(repo_name: str, number: int, finding: Finding) -> list[_Bloc
         _Block("repair", "Remediation", body=prose or "This finding has no repair text.", code=code)
     )
     return blocks
+
+
+def _verification_panel(finding: Finding) -> _Block:
+    """Structured verification rows instead of one packed sentence."""
+
+    v = finding.verification
+    assert v is not None
+    rows: list[tuple[str, str]] = [("Verdict", v.verdict)]
+    if v.priority and v.priority != "none":
+        rows.append(("Priority", v.priority))
+    if v.suggested_rule_id and v.suggested_rule_id != finding.rule_id:
+        rows.append(("Suggested rule", v.suggested_rule_id))
+    if v.via_cluster:
+        rows.append(("Cluster", v.via_cluster))
+    if v.actual_role:
+        rows.append(("Actual role", v.actual_role))
+    if v.rationale.strip():
+        rows.append(("Rationale", _sentence(v.rationale.strip())))
+    if v.defect_hint.strip():
+        rows.append(("Defect hint", _sentence(v.defect_hint.strip())))
+    if v.adjacent_risk.strip():
+        rows.append(("Adjacent risk", _sentence(v.adjacent_risk.strip())))
+    if v.missing_context.strip():
+        rows.append(("Missing context", _sentence(v.missing_context.strip())))
+    if v.evidence_refs:
+        cited = ", ".join(f"{ref.file}:{ref.line}" for ref in v.evidence_refs[:8])
+        if len(v.evidence_refs) > 8:
+            cited += f" (+{len(v.evidence_refs) - 8} more)"
+        rows.append(("Evidence", cited))
+    if v.proposed_cvss_vector.strip():
+        rows.append(("Proposed CVSS", v.proposed_cvss_vector.strip()))
+    return _Block("panel", "Verification", rows=tuple(rows))
+
+
+def _field_stacks(label: str, body: str) -> bool:
+    """True when the value should sit under the label instead of after the colon."""
+
+    if "\n" in body:
+        return True
+    if label in {
+        "Description",
+        "Why it matters",
+        "Impact",
+        "Threat model",
+        "Remediation",
+        "Rationale",
+        "Adjacent risk",
+        "Missing context",
+        "Defect hint",
+        "Owner",
+    }:
+        return True
+    return len(body) > 72
 
 
 def _verdict_body(finding: Finding) -> str:
@@ -953,9 +1011,20 @@ def _markdown_blocks(blocks: list[_Block]) -> list[str]:
         elif block.kind == "p":
             lines.extend([block.text, ""])
         elif block.kind == "field":
-            lines.extend([f"**{block.text}:** {block.body}", ""])
+            if _field_stacks(block.text, block.body):
+                lines.extend([f"**{block.text}:**", "", block.body, ""])
+            else:
+                lines.extend([f"**{block.text}:** {block.body}", ""])
+        elif block.kind == "panel":
+            lines.extend([f"**{block.text}**", ""])
+            for label, value in block.rows:
+                if _field_stacks(label, value):
+                    lines.extend([f"- **{label}:**", "", f"  {value}", ""])
+                else:
+                    lines.append(f"- **{label}:** {value}")
+            lines.append("")
         elif block.kind == "repair":
-            lines.extend([f"**{block.text}:** {block.body}", ""])
+            lines.extend([f"**{block.text}:**", "", block.body, ""])
             if block.code:
                 lines.extend(_fence("fix", block.code))
                 lines.append("")
@@ -997,7 +1066,7 @@ def _html_block(block: _Block) -> str:
     if block.kind == "title":
         return f"<h1>{escape(block.text)}</h1>"
     if block.kind == "h2":
-        return f"<h2>{escape(block.text)}</h2>"
+        return f"<h2 id='{escape(_slug(block.text))}'>{escape(block.text)}</h2>"
     if block.kind == "id":
         return (
             f"<article class='finding' id='{escape(block.text)}'>"
@@ -1006,21 +1075,56 @@ def _html_block(block: _Block) -> str:
     if block.kind == "p":
         return f"<p>{escape(block.text)}</p>"
     if block.kind == "field":
-        body = escape(block.body).replace("\n", "<br>\n")
-        return f"<p><strong>{escape(block.text)}:</strong> {body}</p>"
+        return _html_field(block.text, block.body)
+    if block.kind == "panel":
+        rows = "\n".join(_html_field(label, value) for label, value in block.rows)
+        return f"<section class='panel'><h4>{escape(block.text)}</h4>\n{rows}\n</section>"
     if block.kind == "repair":
         body = escape(block.body).replace("\n", "<br>\n")
         code = ""
         if block.code:
             code = f"<pre><code>{escape(chr(10).join(block.code))}</code></pre>"
-        return f"<p><strong>{escape(block.text)}:</strong> {body}</p>{code}</article>"
+        return (
+            f"<section class='repair'>"
+            f"<span class='label'>{escape(block.text)}:</span>"
+            f"<span class='value'>{body}</span>{code}</section></article>"
+        )
     if block.kind == "evidence":
         code = escape("\n".join(block.code))
-        return f"<p><strong>Evidence:</strong> {escape(block.text)}</p><pre><code>{code}</code></pre>"
+        return (
+            f"<div class='field stack'>"
+            f"<span class='label'>Evidence:</span> "
+            f"<span class='value'>{escape(block.text)}</span></div>"
+            f"<pre><code>{code}</code></pre>"
+        )
     if block.kind == "table":
         css = "index" if block.text == "index" else ""
         return _html_table(block.rows, css)
     return ""
+
+
+def _html_field(label: str, body: str) -> str:
+    stacked = _field_stacks(label, body)
+    css = "field stack" if stacked else "field inline"
+    value = escape(body).replace("\n", "<br>\n")
+    if stacked:
+        return (
+            f"<div class='{css}'>"
+            f"<span class='label'>{escape(label)}:</span>"
+            f"<span class='value'>{value}</span></div>"
+        )
+    return (
+        f"<div class='{css}'>"
+        f"<span class='label'>{escape(label)}:</span>"
+        f"<span class='value'>{value}</span></div>"
+    )
+
+
+def _slug(text: str) -> str:
+    kept = "".join(ch.lower() if ch.isalnum() else "-" for ch in text.strip())
+    while "--" in kept:
+        kept = kept.replace("--", "-")
+    return kept.strip("-") or "section"
 
 
 def _html_table(rows: tuple[tuple[str, ...], ...], css: str = "") -> str:
@@ -1100,14 +1204,15 @@ class _Pdf:
         elif block.kind == "p":
             self._paragraph(block.text, "F1", 11, "0 0 0")
         elif block.kind == "field":
-            self.room(16)
-            self.text("F2", 11, 50, self.y, f"{block.text}:", "0 0 0")
-            self.y -= 14
-            self._paragraph(block.body, "F1", 11, "0 0 0")
+            self._field(block.text, block.body)
+        elif block.kind == "panel":
+            self.room(18)
+            self.text("F2", 11, 50, self.y, block.text, _BLUE)
+            self.y -= 16
+            for label, value in block.rows:
+                self._field(label, value, indent=8)
         elif block.kind == "evidence":
-            self.room(16)
-            self.text("F2", 11, 50, self.y, f"Evidence: {block.text}", "0 0 0")
-            self.y -= 14
+            self._field("Evidence", block.text)
             self._code(block.code)
         elif block.kind == "repair":
             self.room(16)
@@ -1119,6 +1224,41 @@ class _Pdf:
         elif block.kind == "table":
             self._table(block.rows)
 
+    def _field(self, label: str, body: str, *, indent: float = 0.0) -> None:
+        """Short values stay on the label line; long values wrap under the label."""
+
+        x = 50.0 + indent
+        width = max(40, int(92 - indent / 6))
+        prefix = f"{label}: "
+        if _field_stacks(label, body):
+            self.room(16)
+            self.text("F2", 11, x, self.y, f"{label}:", "0 0 0")
+            self.y -= 14
+            self._paragraph(body, "F1", 11, "0 0 0", x=x)
+            return
+        first_room = max(8, width - len(prefix))
+        words = body.split()
+        if not words:
+            self.room(16)
+            self.text("F2", 11, x, self.y, f"{label}:", "0 0 0")
+            self.y -= 14
+            return
+        first = words[0]
+        used = [first]
+        for word in words[1:]:
+            if len(first) + 1 + len(word) > first_room:
+                break
+            first = f"{first} {word}"
+            used.append(word)
+        self.room(16)
+        self.text("F2", 11, x, self.y, prefix.rstrip(), "0 0 0")
+        label_width = max(24.0, len(prefix) * 6.1)
+        self.text("F1", 11, x + label_width, self.y, first, "0 0 0")
+        self.y -= 14
+        rest = words[len(used) :]
+        if rest:
+            self._paragraph(" ".join(rest), "F1", 11, "0 0 0", x=x)
+
     def _code(self, lines: tuple[str, ...]) -> None:
         for raw in lines or ("",):
             for piece in _hard(raw, 84):
@@ -1127,11 +1267,15 @@ class _Pdf:
                 self.text("F3", 9, 54, self.y, piece)
                 self.y -= 13
 
-    def _paragraph(self, text: str, font: str, size: float, color: str) -> None:
+    def _paragraph(
+        self, text: str, font: str, size: float, color: str, *, x: float = 50.0
+    ) -> None:
         width = 92 if size >= 11 else 100
+        if x > 50:
+            width = max(40, width - int((x - 50) / 6))
         for line in _wrap_words(text, width) or [""]:
             self.room(size + 4)
-            self.text(font, size, 50, self.y, line, color)
+            self.text(font, size, x, self.y, line, color)
             self.y -= size + 4
 
     def _table(self, rows: tuple[tuple[str, ...], ...]) -> None:

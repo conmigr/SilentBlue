@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 
 from silentblue.cost import dollars, rate_for
@@ -31,8 +32,11 @@ class StageContext:
         self.graph_ready = False
         self._lock = threading.Lock()
         self._local = threading.local()
+        self._inflight: dict[int, tuple[float, str]] = {}
+        self._inflight_seq = 0
         self.stop_event: threading.Event | None = None
         self.on_progress: Callable[[dict], None] | None = None
+        self.on_status: Callable[[str], None] | None = None
         self.on_usage: Callable[[ModelReply | None, str, str, str], None] | None = None
         self.store = None
         self.output_dir = None
@@ -47,6 +51,38 @@ class StageContext:
     def note_progress(self, **update: object) -> None:
         if self.on_progress is not None:
             self.on_progress(update)
+
+    def note_status(self, message: str) -> None:
+        if self.on_status is not None:
+            self.on_status(message)
+
+    def begin_work(self, label: str) -> int:
+        """Mark an in-flight unit or model call so progress can show activity before it finishes."""
+
+        with self._lock:
+            self._inflight_seq += 1
+            work_id = self._inflight_seq
+            self._inflight[work_id] = (time.monotonic(), label)
+            active = len(self._inflight)
+            calls = self.model_calls
+        self.note_progress(
+            detail=f"waiting on model  ({active} in flight)  {label}",
+            model_calls=calls,
+            inflight=active,
+        )
+        self.note_status(f"calling model  {label}  ({active} in flight)")
+        return work_id
+
+    def end_work(self, work_id: int) -> None:
+        with self._lock:
+            self._inflight.pop(work_id, None)
+            active = len(self._inflight)
+            calls = self.model_calls
+            label = ""
+            if self._inflight:
+                _started, label = next(iter(self._inflight.values()))
+        detail = f"{active} in flight  {label}".strip() if active else ""
+        self.note_progress(detail=detail, model_calls=calls, inflight=active)
 
     def complete(self, system: str, user: str) -> str | None:
         """Call the model once, or return None when the budget or the route fails."""
@@ -63,6 +99,8 @@ class StageContext:
                 self._local.refused = True
                 return None
             self.model_calls += 1
+            call_no = self.model_calls
+        work_id = self.begin_work(f"call {call_no}")
         try:
             reply = self.client.complete(system, user)
         except UsageError as exc:
@@ -74,6 +112,8 @@ class StageContext:
             self._local.failure = failure_label(exc)
             self._fail(self._local.failure)
             return None
+        finally:
+            self.end_work(work_id)
         return self._record(reply)
 
     def _blocked(self) -> bool:

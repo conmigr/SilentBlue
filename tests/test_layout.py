@@ -8,6 +8,10 @@ def test_help_groups_name_the_commands():
     assert "/status" in short
     assert "/findings osv" not in short
     assert "/scan osv" in help_text("scan")
+    assert "How scan and rescan work" in help_text("scan")
+    assert "How budget works" in help_text("budget")
+    assert "How the AI model is used" in help_text("model")
+    assert "How verify works" in help_text("verify")
     assert "/exclusions" in help_text("findings")
     assert "/model draft" in help_text("model")
     assert help_text("wipe") == ""

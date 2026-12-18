@@ -12,7 +12,7 @@ from pathlib import Path
 from silentblue import __version__
 from silentblue.checkpoints import CheckpointStore, prune_repo_runs
 from silentblue.config import load_config
-from silentblue.cost import actual_cost, estimate_spend, format_usd
+from silentblue.cost import actual_cost, estimate_spend, format_budget_advice, format_usd, recommend_budget
 from silentblue.envfile import load_operator_env
 from silentblue.errors import SilentBlueError, UsageError
 from silentblue.assess import prepare_graph
@@ -151,7 +151,12 @@ def run_scan(
             and outcomes.get("d8") in {"completed", "cached"}
             and _should_verify(config, state, outcomes)
         ):
+            if on_status is not None:
+                on_status("stage verify started")
+            ctx.on_status = on_status
             state = _run_verify_pass(state, ctx, config, root, state_root, client, output_dir, cwd)
+            if on_status is not None:
+                on_status(f"stage verify {state.verify_status or 'completed'}")
         degraded = state.degraded
         model_calls = state.model_calls
         state = _attach_cost(state, config)
@@ -340,6 +345,19 @@ def estimate_repo(
         f"follow_up_calls: {estimate.follow_up_calls}",
         f"verify_calls: {estimate.verify_calls}",
     ]
+    findings_for_advice = 0
+    previous = _previous_report(root, config.output.dirname, output_dir=None, cwd=cwd or Path.cwd())
+    if previous is not None:
+        findings_for_advice = len(previous.findings)
+    advice = recommend_budget(
+        source_files=source_files,
+        review_files=review_files if config.profile == "assess" else source_files,
+        finding_count=findings_for_advice,
+        max_files_per_unit=config.budgets.max_files_per_unit,
+        current_workers=config.budgets.workers,
+        current_max_calls=config.model.max_calls,
+    )
+    lines.extend(format_budget_advice(advice))
     if scope.submodules:
         lines.append(f"submodules: {len(scope.submodules)}")
     if scope.submodule_gaps:
@@ -663,11 +681,14 @@ def _run_verify_pass(
         v_ctx.output_dir = output_dir
         v_ctx.cwd = cwd
         v_ctx.on_usage = ctx.on_usage
+        v_ctx.on_progress = ctx.on_progress
+        v_ctx.on_status = ctx.on_status
         v_ctx.stop_event = ctx.stop_event
     else:
         v_ctx = ctx
     label = f"{v_model.provider}/{v_model.name}" if v_model.name else v_model.provider
     threat_card = _threat_card(root, state_root, output_dir=output_dir, cwd=cwd)
+    v_ctx.note_progress(stage="verify", units_done=0, units_total=max(len(state.findings), 1))
     verified, summary = verify_findings(
         root,
         list(state.findings),

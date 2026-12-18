@@ -28,32 +28,123 @@ HELP_SHORT = """\
 /status     Where this session is
 /findings   The gaps, or /finding sam-1 for one
 /scan       Detect. /scan osv and /scan assess ask first
+/budget     Recommended ceilings; /budget apply this session
 /model      Draft or accept the threat model
 /report     The HTML, PDF, and JSON that were written
 /quit       Leave
 
-/help scan, /help findings, or /help model shows that group.
-A sentence works in place of a command.
+Ask how budget, scan, or the model works — or /help budget, /help scan,
+/help model, /help verify, /help findings. A sentence works in place of a command.
 """
+
+
+def session_start_guide(*, reused_report: bool, finding_count: int = 0) -> str:
+    """Short opening walkthrough so the operator knows the next few moves."""
+
+    if reused_report:
+        head = (
+            f"Loaded the last report ({finding_count} findings). "
+            "No opening detect — use /scan fresh only when the code changed."
+        )
+        next_step = (
+            "Next: if offered a budget, answer yes; then /verify (cheap on a large report) "
+            "or /scan assess osv (full model + advisories)."
+        )
+    else:
+        head = "Opening detect finished. Findings are ready for review or a deeper pass."
+        next_step = (
+            "Next: if offered a budget, answer yes; then /scan assess osv "
+            "or /verify if you only want a second look at findings."
+        )
+    return "\n".join(
+        [
+            head,
+            "",
+            "How to run this session",
+            "  1. Budget   — yes to apply ceilings for this session; /budget save to persist",
+            "  2. Deepen   — /scan assess osv   or   /verify",
+            "  3. Read     — /findings   /finding 1   /report",
+            "  4. Model    — /model draft   then   /model accept",
+            "  5. Rescan   — /scan or /scan fresh only when the tree changed",
+            "",
+            next_step,
+            "Ask how budget or the model works. /help for the command list.",
+        ]
+    )
+
 
 HELP_SCAN = """\
 Scan
 
-  /scan                 Run a detect scan
-  /scan fresh           Detect from scratch, ignoring prior results
-  /scan osv             Detect, then query OSV. Asks first
-  /scan assess          Assess. Prints the estimate and asks first
-  /scan assess fresh    Assess from scratch, ignoring prior results. Asks first
-  /scan assess osv      Assess, then query OSV. Asks first
-  /scan resume          Continue an assess scan from the last finished unit
-  /verify               Second-layer verification of findings. Asks first
-  /clean                Clear prior scan reports, cases, and checkpoints
+Commands
+  /scan                 Detect only (offline rules, no model calls)
+  /scan fresh           Detect from scratch; ignore prior detect cache
+  /scan osv             Detect, then query OSV advisories. Asks first
+  /scan assess          Model review of open cases. Prints estimate; asks first
+  /scan assess fresh    Assess from scratch. Asks first
+  /scan assess osv      Assess, then OSV. Asks first
+  /scan resume          Continue assess from the last finished unit
+  /verify               Second-layer check of findings (uses model). Asks first
+  /clean                Clear prior reports, cases, and checkpoints
   /deploy               Review deployment files. Asks first
+
+How scan and rescan work
+  Detect walks the tree with local detectors. It does not call the LLM.
+  Opening run reuses findings.json when present so you are not stuck in a
+  long detect before you can act. That is not a full rescan.
+  /scan runs detect again and can keep prior advisories when possible.
+  /scan fresh throws away detect checkpoints and rebuilds from the tree.
+  Use a rescan when the code changed. If you only need deeper review of an
+  existing report, prefer /verify or /scan assess osv — not another detect.
+  Assess batches review units to the configured model until max_calls is hit.
+  Verify spends the same call budget on findings already in the report.
+"""
+
+HELP_BUDGET = """\
+Budget
+
+Commands
+  /budget               Show recommended workers and max_calls for this report
+  /budget apply         Apply those ceilings for this session (no restart)
+  /budget save          Write current ceilings to ~/.silentblue/.env
+  /budget max_calls N   Override SILENTBLUE_MAX_CALLS for this session
+  /budget workers N     Override SILENTBLUE_WORKERS for this session
+  /cost                 Tokens and calls spent since this session started
+
+How budget works
+  SILENTBLUE_MAX_CALLS caps model round-trips for assess and for verify.
+  The default (often 40) is a safety ceiling, not a promise to cover every
+  finding. Large reports need a higher ceiling or verify will stop early.
+  SILENTBLUE_WORKERS is how many review units run in parallel.
+  Recommendations are sized from source files and finding count. Apply them
+  in-session with yes or /budget apply; /budget save persists for next run.
+  Editing .env alone does not change an already-open session — apply here,
+  or quit and start run again after save.
+"""
+
+HELP_VERIFY = """\
+Verify
+
+Commands
+  /verify               Second-layer verification of findings. Asks first
+
+How verify works
+  Verify does not re-walk the whole tree like detect. It takes findings
+  already in the report, builds an evidence packet per cluster or finding,
+  and asks the model to confirm, downgrade, or mark needs_verification.
+  It shares SILENTBLUE_MAX_CALLS with assess. On thousands of findings,
+  raise the budget first (/budget apply), then /verify, so calls go to
+  findings instead of another detect.
+  While it runs, the terminal live line shows cluster/finding progress and
+  model calls. Type /status for the same counters if the prompt is free.
+  Prefer /verify after a solid detect when you want a skeptical second pass
+  without paying for a full assess read of the tree.
 """
 
 HELP_FINDINGS = """\
 Findings
 
+Commands
   /findings             Gaps from the latest report
   /findings osv         Only the OSV rows
   /findings counts      Count by control category and severity
@@ -75,21 +166,39 @@ Findings
 HELP_MODEL = """\
 Model
 
+Threat-model commands
   /model                Show the threat model
-  /model draft          Draft from the current findings
-  /model draft assess   Draft after reading source. Asks first
+  /model draft          Draft from the current findings (no extra source read)
+  /model draft assess   Draft after the model reads source. Asks first
   /model assume <text>  Add an assumption. Asks first
   /model accept         Record acceptance. The sentence form asks first
   /cost                 Cost since this session started
 
+How the AI model is used
+  Detect never calls the model. Assess and verify do.
+  Assess sends batched file excerpts and open cases; the model may add
+  observations, clear cases, or confirm sinks within the call budget.
+  Verify challenges existing findings with evidence packets; it does not
+  invent a new tree walk.
+  /model draft builds a defensive threat model from findings. Accepting it
+  records posture for later assess/verify prompts. It does not hide findings.
+  Which provider or model name is configured is separate — ask
+  "what model am I using?" for the live route.
+
 A request to drop a finding or change the mission is refused.
 """
+
+HELP_PIPELINE = HELP_MODEL
 
 _TOPICS = {
     "": HELP_SHORT,
     "scan": HELP_SCAN,
+    "rescan": HELP_SCAN,
     "findings": HELP_FINDINGS,
     "model": HELP_MODEL,
+    "pipeline": HELP_PIPELINE,
+    "budget": HELP_BUDGET,
+    "verify": HELP_VERIFY,
 }
 
 

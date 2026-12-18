@@ -290,3 +290,48 @@ def test_report_renders_verification_section_and_sarif_suppressions(tmp_path):
     results = sarif["runs"][0]["results"]
     dismissed_sarif = [r for r in results if r["ruleId"] == "dynamic-eval"][0]
     assert "suppressions" in dismissed_sarif
+
+
+def test_verify_publishes_progress_and_status(tmp_path):
+    (tmp_path / "app.py").write_text("import re\nm = re.compile('a').exec(s)\n", encoding="utf-8")
+    f = _finding("app.py", 2, "dynamic-eval", "m = re.compile('a').exec(s)")
+    client = _ScriptedClient(
+        [
+            {
+                "verdict": "false_positive_pattern",
+                "rationale": "Regex exec method call, not dynamic code execution.",
+                "evidence_refs": [{"file": "app.py", "line": 2, "note": "re.compile.exec"}],
+            }
+        ]
+    )
+    ctx = _ctx(client)
+    progress: list[dict] = []
+    status: list[str] = []
+    ctx.on_progress = progress.append
+    ctx.on_status = status.append
+    verify_findings(tmp_path, [f], ctx, model_label="fake")
+    stages = [item.get("stage") for item in progress]
+    assert "verify findings" in stages
+    assert "verify done" in stages
+    assert any(item.get("units_total", 0) >= 1 for item in progress)
+    assert any(line.startswith("verify ") for line in status)
+    assert any("calling model" in line or "building packet" in line for line in status)
+
+
+def test_map_work_yields_as_each_worker_finishes():
+    import time
+    from silentblue.assess import _map_work
+
+    ctx = _ctx(_ScriptedClient([]))
+    ctx.config.budgets.workers = 2
+    seen: list[int] = []
+
+    def worker(item: int) -> int:
+        time.sleep(0.05 if item == 1 else 0.01)
+        return item
+
+    for value in _map_work(ctx, [1, 2, 3], worker):
+        seen.append(value)
+        if len(seen) == 1:
+            assert value in {2, 3}
+    assert sorted(seen) == [1, 2, 3]

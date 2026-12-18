@@ -55,6 +55,113 @@ class SpendEstimate:
     verify_calls: int = 0
 
 
+@dataclass(frozen=True)
+class BudgetAdvice:
+    """Size-based ceilings an operator should set before assess or verify."""
+
+    workers: int
+    assess_calls: int
+    verify_calls: int
+    current_workers: int
+    current_max_calls: int
+    under_provisioned: bool
+    notes: tuple[str, ...]
+
+
+def recommend_budget(
+    *,
+    source_files: int,
+    review_files: int | None = None,
+    finding_count: int = 0,
+    max_files_per_unit: int = 4,
+    current_workers: int = 4,
+    current_max_calls: int = 40,
+) -> BudgetAdvice:
+    """Recommend workers and call ceilings from inventory and finding volume.
+
+    Assess needs one call per review-list unit plus miss/retry headroom.
+    Verify is sized from open findings (cluster sampling plus individual leftovers),
+    not from file units. Defaults (4 workers / 40 calls) are fine for small trees
+    and will starve large repos before verification starts.
+    """
+
+    files = max(0, source_files if review_files is None else review_files)
+    per_unit = max(1, max_files_per_unit)
+    units = math.ceil(files / per_unit) if files else 0
+    retries = units // _RETRY_EVERY
+    miss = units
+    density = max(0, finding_count) if finding_count > 0 else max(0, files // _FINDING_DENSITY)
+    # Cluster triage: ~1 call per ~16 findings when many share a shape; leftover
+    # first-party rows still need individual packets (~1 call per ~5 findings).
+    verify_calls = min(10_000, max(0, density // 16 + density // 5))
+    if density and verify_calls < 40:
+        verify_calls = min(40, density)
+    assess_calls = min(10_000, units + retries + miss + max(verify_calls, density // 4))
+    workers = _recommend_workers(files)
+    needed = max(assess_calls, verify_calls)
+    under = current_max_calls < needed or (files >= 80 and current_workers < workers)
+    notes: list[str] = []
+    if under and current_max_calls < needed:
+        notes.append(
+            f"Current SILENTBLUE_MAX_CALLS={current_max_calls} is below the "
+            f"~{needed} calls this repository size needs for a full assess+verify."
+        )
+        notes.append(
+            f"Set SILENTBLUE_MAX_CALLS={max(assess_calls, verify_calls)} "
+            f"(and optionally SILENTBLUE_WORKERS={workers}) in ~/.silentblue/.env, "
+            "then quit and restart run."
+        )
+    if finding_count >= 200:
+        notes.append(
+            "For large finding sets, run detect first, then /verify (or scan --verify) "
+            "so the call budget is spent on findings instead of re-reading the tree."
+        )
+    if not notes and needed:
+        notes.append(
+            f"Recommended ceilings for this size: workers={workers}, "
+            f"assess≈{assess_calls} calls, verify≈{verify_calls} calls."
+        )
+    return BudgetAdvice(
+        workers=workers,
+        assess_calls=assess_calls,
+        verify_calls=verify_calls,
+        current_workers=current_workers,
+        current_max_calls=current_max_calls,
+        under_provisioned=under,
+        notes=tuple(notes),
+    )
+
+
+def format_budget_advice(advice: BudgetAdvice) -> list[str]:
+    """Render budget advice lines for estimate and session output."""
+
+    lines = [
+        f"recommended_workers: {advice.workers}",
+        f"recommended_max_calls_assess: {advice.assess_calls}",
+        f"recommended_max_calls_verify: {advice.verify_calls}",
+    ]
+    if advice.under_provisioned:
+        lines.append(
+            f"budget_warning: current workers={advice.current_workers}, "
+            f"max_calls={advice.current_max_calls} look too small for this repository"
+        )
+    for note in advice.notes:
+        lines.append(f"budget_advice: {note}")
+    return lines
+
+
+def _recommend_workers(review_files: int) -> int:
+    if review_files >= 1000:
+        return 24
+    if review_files >= 500:
+        return 16
+    if review_files >= 200:
+        return 12
+    if review_files >= 80:
+        return 8
+    return 4
+
+
 def rate_for(provider: str, model: str) -> tuple[float, float] | None:
     """Return USD per million input and output tokens, or None when unpublished."""
 
