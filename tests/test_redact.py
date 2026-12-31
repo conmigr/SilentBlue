@@ -17,6 +17,7 @@ def test_redact_assignment_and_tokens():
     assert "AKIA0123456789ABCD" not in cleaned
     assert "abcdefghijklmnopqrstuvwxyz" not in cleaned
     assert REDACTED in cleaned
+    assert "[REDACTED]" not in cleaned
     assert redact(cleaned) == cleaned
 
 

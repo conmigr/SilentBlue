@@ -1141,11 +1141,12 @@ def _observation_to_finding(repo: Path, unit: WorkUnit, item: dict) -> Finding |
     relative = item["file"]
     if relative not in unit.paths:
         return None
-    snippet = source_line(repo, relative, item["line"])
-    if snippet is None:
+    raw = source_line(repo, relative, item["line"], redact_line=False)
+    if raw is None:
         return None
+    snippet = redact(raw)[:240]
     category = item["category"] or "observation"
-    if _placeholder_secret_observation(category, str(item.get("title") or ""), snippet):
+    if _placeholder_secret_observation(category, str(item.get("title") or ""), raw):
         return None
     playbook = _match_playbook(category)
     family = playbook or category
@@ -1220,7 +1221,14 @@ _ACCESS_ALIAS = re.compile(
 )
 
 
-def source_line(repo: Path, relative: str, line: int, max_chars: int = 240) -> str | None:
+def source_line(
+    repo: Path,
+    relative: str,
+    line: int,
+    max_chars: int = 240,
+    *,
+    redact_line: bool = True,
+) -> str | None:
     """Read one in-scope line. Links that leave the repository are refused."""
 
     path = repo / relative
@@ -1232,7 +1240,10 @@ def source_line(repo: Path, relative: str, line: int, max_chars: int = 240) -> s
                 if "\0" in content:
                     return None
                 if number == line:
-                    return redact(content.rstrip("\n"))[:max_chars]
+                    text = content.rstrip("\n")
+                    if redact_line:
+                        text = redact(text)
+                    return text[:max_chars]
     except OSError:
         return None
     return None
