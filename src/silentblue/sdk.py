@@ -37,6 +37,7 @@ def scan(
     fresh: bool = False,
     osv: bool | None = None,
     verify: str | bool | None = None,
+    max_calls: int | None = None,
 ) -> ScanResult:
     """Scan one repository and write the report into the external workspace."""
 
@@ -52,6 +53,7 @@ def scan(
         profile=profile,
         osv=osv,
         verify=verify,
+        max_calls=max_calls,
     )
 
 
@@ -74,6 +76,7 @@ def verify(
     config: str | Path | None = None,
     state_dir: str | Path | None = None,
     output_dir: str | Path | None = None,
+    max_calls: int | None = None,
 ) -> VerifyResult:
     """Run the second-layer verification agent on an existing report."""
 
@@ -83,6 +86,7 @@ def verify(
         config_path=_path(config),
         state_dir=_path(state_dir),
         output_dir=_path(output_dir),
+        max_calls=max_calls,
     )
 
 

@@ -85,6 +85,9 @@ def scan_outcome(
     surface: Surface = "session",
     repo: str = "<repo>",
     warnings: list[str] | None = None,
+    cost_cap: float | None = None,
+    calls_needed: int = 0,
+    calls_now: int | None = None,
 ) -> list[str]:
     """Lines that say what happened, why, and the single next step."""
 
@@ -102,6 +105,23 @@ def scan_outcome(
     for warning in warnings or []:
         lines.append(f"  Warning        {warning}")
     why = _why(tally, workers=workers, max_calls=max_calls, budget_exhausted=budget_exhausted, owner_stopped=owner_stopped)
+    follow_up_open = profile == "assess" and ("stopped" in {state.refute_status, state.miss_status}
+                                              or state.verify_status == "partial")
+    review_open = tally is not None and tally.paths_read < tally.paths and tally.retryable > 0
+    if review_open or follow_up_open:
+        lines.extend(_progress_lines(state, max_calls, calls_now, calls_needed))
+    if follow_up_open and not review_open:
+        if owner_stopped:
+            why = "The run was stopped before the follow-up checks finished."
+        elif cost_cap is not None:
+            why = f"The cost ceiling (${cost_cap:g}) was reached before the follow-up checks finished."
+        else:
+            why = f"The call budget (max_calls={max_calls:,}) ran out before the follow-up checks finished."
+        lines.append(f"  Why            {why}")
+        lines.append(f"  Next step      {_continue(surface, repo, calls_needed, 'the rest')}")
+        return lines
+    if cost_cap is not None and not owner_stopped and why.startswith("The call budget"):
+        why = f"The cost ceiling (${cost_cap:g}) was reached before every listed file was read."
     if why:
         lines.append(f"  Why            {why}")
     lines.append(
@@ -114,9 +134,52 @@ def scan_outcome(
             owner_stopped=owner_stopped,
             surface=surface,
             repo=repo,
+            calls_needed=calls_needed,
         )
     )
     return lines
+
+
+def stopped_at(state: RunState) -> str:
+    """Where an unfinished assess run is."""
+
+    from silentblue.assess import _successfully_read, retryable_units
+
+    left = len(state.units) - len(set(state.reviewed_units)) + len(retryable_units(state))
+    if left > 0:
+        return f"Stopped in file review with {len(_successfully_read(state)):,} of {len(state.review_paths):,} files read"
+    if state.refute_status == "stopped":
+        return f"Stopped in the refute pass after {len(state.refute_done):,} findings"
+    if state.miss_status == "stopped":
+        return f"Stopped in the miss pass after {len(state.miss_done):,} files"
+    if state.verify_status == "partial":
+        checked = sum(1 for f in state.findings if f.verification is not None)
+        return f"Stopped in verification with {checked:,} of {len(state.findings):,} findings checked"
+    return "File review finished"
+
+
+def _progress_lines(state: RunState, max_calls: int, calls_now: int | None, needed: int) -> list[str]:
+    used = state.model_calls if calls_now is None else calls_now
+    total = f", {state.model_calls:,} in total" if used != state.model_calls else ""
+    lines = [
+        f"  Progress       {stopped_at(state)}. Finished work is saved.",
+        f"    calls used        {used:,} of {max_calls:,} allowed{total}",
+    ]
+    if needed:
+        lines.append(f"    calls to finish   about {needed:,} more")
+    return lines
+
+
+def _continue(surface: Surface, repo: str, needed: int, what: str) -> str:
+    resume = _resume(surface, repo)
+    if surface == "session":
+        return f"{resume} continues with {what}. {resume} N sets how many more calls to allow."
+    flag = f" --max-calls {needed}" if needed else ""
+    return f"{resume}{flag} continues with {what}."
+
+
+def _resume(surface: Surface, repo: str) -> str:
+    return "/scan resume" if surface == "session" else f"silentblue scan --repo {repo} --profile assess --resume"
 
 
 def _review_lines(tally: ReviewTally) -> list[str]:
@@ -219,9 +282,10 @@ def _next_step(
     owner_stopped: bool,
     surface: Surface,
     repo: str,
+    calls_needed: int = 0,
 ) -> str:
     session = surface == "session"
-    resume = "/scan resume" if session else f"silentblue scan --repo {repo} --profile assess --resume"
+    resume = _resume(surface, repo)
     if tally is not None and tally.paths_read < tally.paths:
         pending = f"{tally.retryable:,} units"
         top = _dominant_failure(tally)
@@ -241,9 +305,7 @@ def _next_step(
                 "SILENTBLUE_MODEL (a new model starts a new review instead of resuming)."
             )
         if budget_exhausted or tally.not_started:
-            if session:
-                return f"{resume} offers a budget for the {pending} left."
-            return f"Raise SILENTBLUE_MAX_CALLS, then {resume} (reads the {pending} left)."
+            return _continue(surface, repo, calls_needed, f"the {pending} left")
         return f"{_cap(resume)} (retries {pending})."
     product = [finding for finding in report.findings if product_gap(finding)]
     unchecked = sum(1 for f in product if f.origin == "assessment" and f.verification is None)
@@ -269,6 +331,8 @@ def verify_outcome(
     max_calls: int,
     surface: Surface = "session",
     repo: str = "<repo>",
+    cost_cap: float | None = None,
+    calls_needed: int = 0,
 ) -> list[str]:
     """What verification changed, what is still unchecked, and the next step."""
 
@@ -310,10 +374,18 @@ def verify_outcome(
         setting = f"/budget workers {lower}" if session else f"set SILENTBLUE_WORKERS={lower}"
         lines.append(f"  Why            Most failed calls: {top}. {workers} parallel workers may be more than the provider accepts.")
         lines.append(f"  Next step      {_cap(setting)}, then {again} (checks the {len(unchecked):,} left).")
+    elif cost_cap is not None and unchecked:
+        lines.append(f"  Why            The cost ceiling (${cost_cap:g}) was reached.")
+        lines.append(f"  Next step      {again} continues with a fresh ${cost_cap:g} for the {len(unchecked):,} left.")
     elif budget_exhausted and unchecked:
         lines.append(f"  Why            The call budget (max_calls={max_calls:,}) ran out.")
-        step = f"{again} offers a budget for the {len(unchecked):,} left." if session else (
-            f"Raise SILENTBLUE_MAX_CALLS, then {again} (checks the {len(unchecked):,} left).")
+        if calls_needed:
+            lines.append(f"    calls to finish   about {calls_needed:,} more")
+        if session:
+            step = f"{again} checks the {len(unchecked):,} left. {again} N sets how many more calls to allow."
+        else:
+            flag = f" --max-calls {calls_needed}" if calls_needed else ""
+            step = f"{again}{flag} checks the {len(unchecked):,} left."
         lines.append(f"  Next step      {step}")
     elif gaps:
         look = "/findings lists them; /report opens the full report." if session else "Open latest.html in the report folder."

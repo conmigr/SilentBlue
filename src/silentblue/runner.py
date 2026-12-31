@@ -9,6 +9,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from silentblue import __version__
 from silentblue.checkpoints import CheckpointStore, prune_repo_runs
 from silentblue.config import load_config
@@ -72,6 +74,7 @@ def run_scan(
     advisory_fetch=None,
     retain_advisories: bool = False,
     verify: str | bool | None = None,
+    max_calls: int | None = None,
 ) -> ScanResult:
     """Run the detect pipeline and write a report when the scope is non-empty."""
 
@@ -101,7 +104,7 @@ def run_scan(
             raise UsageError("--fresh and --resume cannot be used together")
         load_operator_env(root, cwd or Path.cwd())
         loaded = _apply_verify_setting(load_config(config_path, cwd or Path.cwd(), root, profile), verify)
-        config = _apply_budget_env(_prepare_model(loaded))
+        config = _apply_budget_env(_prepare_model(loaded), max_calls=max_calls)
         profile_name = config.profile
         selected = _stages_for(stop_after)
         state_root = resolve_state_dir(state_dir, root)
@@ -120,6 +123,8 @@ def run_scan(
             prune_repo_runs(state_root, root)
             store.reset()
         elif resume:
+            if config.profile == "assess":
+                _require_saved(store, root)
             store.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         else:
             store.reset()
@@ -143,7 +148,7 @@ def run_scan(
             from silentblue.supply import apply_advisories
 
             state = apply_advisories(state, fetch=advisory_fetch)
-        elif retain_advisories and not fresh and state.scope is not None:
+        elif (retain_advisories or (resume and config.profile == "assess")) and not fresh and state.scope is not None:
             from silentblue.supply import retain_advisories as _retain_advisories
 
             previous = _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=cwd)
@@ -154,11 +159,13 @@ def run_scan(
             and outcomes.get("d8") in {"completed", "cached"}
             and _should_verify(config, state, outcomes)
         ):
-            if outcomes.get("d8") == "cached":
-                state = _keep_verdicts(state, _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=cwd))
+            if resume:
+                state = _keep_verdicts(state, _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=cwd),
+                                       store.load_verified(), ctx)
             if on_status is not None:
                 on_status("stage verify started")
             ctx.on_status = on_status
+            ctx.store = store
             state = _run_verify_pass(state, ctx, config, root, state_root, client, output_dir, cwd)
             if on_status is not None:
                 on_status(f"stage verify {state.verify_status or 'completed'}")
@@ -236,6 +243,13 @@ def run_scan(
                 "Some model calls failed or returned unusable replies outside the file review. "
                 "Results may be incomplete; exit code is 1."
             )
+        needed = 0
+        if config.profile == "assess" and _unfinished(state):
+            try:
+                needed = plan_budget(repo=root, kind="resume", state_dir=state_root, output_dir=output_dir, cwd=cwd,
+                                     report=report, config=config).recommended
+            except Exception:
+                logger.warning("resume estimate failed", exc_info=True)
         for surface in ("session", "cli"):
             lines = scan_outcome(
                 report,
@@ -244,6 +258,9 @@ def run_scan(
                 workers=config.budgets.workers,
                 max_calls=config.model.max_calls,
                 budget_exhausted=ctx.budget_exhausted or state.review_stop == "budget",
+                cost_cap=ctx.cost_cap_hit(),
+                calls_needed=needed,
+                calls_now=ctx.model_calls - ctx.resumed_calls,
                 owner_stopped=owner_stopped,
                 surface=surface,
                 repo=str(root),
@@ -415,6 +432,7 @@ def plan_budget(
     cwd: Path | None = None,
     fresh: bool = False,
     report: FinalReport | None = None,
+    config: AppConfig | None = None,
 ):
     """Measure the calls one command needs. ``kind`` is assess, resume, verify, or both."""
 
@@ -424,7 +442,7 @@ def plan_budget(
     root = _require_repo(repo)
     work = cwd or Path.cwd()
     load_operator_env(root, work)
-    config = _budget_config(root, None, work)
+    config = config or _budget_config(root, None, work)
     state_root = resolve_state_dir(state_dir, root)
     scope = collect_scope(root, config.scope, extra_exclude_dirs={config.output.dirname})
     if report is None:
@@ -434,17 +452,10 @@ def plan_budget(
     saved, stage = (None, "")
     if kind == "resume":
         store = CheckpointStore(state_root / "runs" / _run_id(root, config))
-        match = dict(repo=str(root), tool_version=__version__, ruleset_digest=ruleset_digest())
-        # Walk forward as _run_stages does; later checkpoints can outlive a stage about to rerun.
-        for name in ("d3", "d4", "d5", "d6", "d7", "d8"):
-            loaded = store.load(name, **match) or store.load_partial(name, **match)  # type: ignore[arg-type]
-            if loaded is None:
-                break
-            saved, stage = loaded, name
-            if name == "d4" and (set(loaded.reviewed_units) < {u.unit_id for u in loaded.units} or retryable_units(loaded)):
-                break
-            if name == "d6" and "stopped" in {loaded.refute_status, loaded.miss_status}:
-                break
+        _require_saved(store, root)
+        saved, stage = _saved_point(store, root)
+        if saved is not None and stage == "d8":
+            saved = _keep_verdicts(saved, report, store.load_verified())
     plan = plan_assess(
         root, saved.scope if saved is not None and saved.scope is not None else scope, config, state_root,
         previous=report, output_dir=output_dir, cwd=work, fresh=fresh, resume=saved, resume_stage=stage,
@@ -455,13 +466,90 @@ def plan_budget(
     return plan
 
 
-def _keep_verdicts(state: RunState, previous: FinalReport | None) -> RunState:
+def _match(root: Path) -> dict:
+    return dict(repo=str(root), tool_version=__version__, ruleset_digest=ruleset_digest())
+
+
+def _require_saved(store: CheckpointStore, root: Path) -> None:
+    """Refuse to turn a resume into a new paid run when nothing usable is saved."""
+
+    if store.load("d0", **_match(root)) is not None:
+        return
+    version = store.saved_version()
+    why = (f"the saved run was made by Silent Blue {version} and cannot be continued by this version"
+           if version else "no saved assess run for this repository and model")
+    raise UsageError(f"nothing to resume: {why}. Start a new assess scan instead.")
+
+
+def _saved_point(store: CheckpointStore, root: Path) -> tuple[RunState | None, str]:
+    """Walk forward as _run_stages does; later checkpoints can outlive a stage about to rerun."""
+
+    saved, stage = None, ""
+    match = _match(root)
+    for name in ("d3", "d4", "d5", "d6", "d7", "d8"):
+        loaded = store.load(name, **match) or store.load_partial(name, **match)  # type: ignore[arg-type]
+        if loaded is None:
+            break
+        saved, stage = loaded, name
+        if name == "d4" and (set(loaded.reviewed_units) < {u.unit_id for u in loaded.units} or retryable_units(loaded)):
+            break
+        if name == "d6" and "stopped" in {loaded.refute_status, loaded.miss_status}:
+            break
+    return saved, stage
+
+
+def _unfinished(state: RunState) -> bool:
+    return bool(
+        set(state.reviewed_units) < {u.unit_id for u in state.units}
+        or retryable_units(state)
+        or "stopped" in {state.refute_status, state.miss_status}
+        or state.verify_status == "partial"
+    )
+
+
+def saved_progress(*, repo: Path, state_dir: Path | None = None, cwd: Path | None = None) -> str:
+    """One line on where an unfinished assess run stopped, or "" when there is none."""
+
+    root = _require_repo(repo)
+    work = cwd or Path.cwd()
+    load_operator_env(root, work)
+    config = _budget_config(root, None, work)
+    store = CheckpointStore(resolve_state_dir(state_dir, root) / "runs" / _run_id(root, config))
+    if not store.checkpoint_dir.is_dir():
+        return ""
+    saved, stage = _saved_point(store, root)
+    if saved is None:
+        return ""
+    if stage == "d8":
+        saved = _keep_verdicts(saved, None, store.load_verified())
+    if not saved.model_calls or not _unfinished(saved):
+        return ""
+    from silentblue.outcome import stopped_at
+
+    return f"{stopped_at(saved)}; {saved.model_calls:,} calls used"
+
+
+def _keep_verdicts(state: RunState, previous: FinalReport | None, verified: RunState | None = None,
+                   ctx: StageContext | None = None) -> RunState:
     """On resume, findings already verified in this run are not checked again."""
 
-    if previous is None or previous.version != state.tool_version or previous.ruleset_digest != state.ruleset_digest:
-        return state
-    done = {(f.case_id, f.file, f.line): f for f in previous.findings if f.verification is not None}
-    return state.model_copy(update={"findings": [done.get((f.case_id, f.file, f.line), f) for f in state.findings]})
+    rows: list = []
+    update: dict = {}
+    if verified is not None and verified.started_at == state.started_at and verified.tool_version == state.tool_version:
+        rows += verified.findings
+        update = {k: getattr(verified, k) for k in ("model_calls", "input_tokens", "output_tokens", "cached_tokens",
+                                                     "spent_usd", "usage_known", "verify_status")}
+    if previous is not None and previous.version == state.tool_version and previous.ruleset_digest == state.ruleset_digest:
+        rows += previous.findings
+    done = {(f.case_id, f.file, f.line): f for f in rows if f.verification is not None}
+    state = state.model_copy(update={**update, "findings": [done.get((f.case_id, f.file, f.line), f) for f in state.findings]})
+    if ctx is not None and update:
+        # Count earlier verification calls in the total without charging this resume for them.
+        made, spent = ctx.calls_now(), ctx.spent_now()
+        ctx.note_loaded(state)
+        ctx.resumed_calls = ctx.model_calls - made
+        ctx.resumed_usd = ctx.spent_usd - spent
+    return state
 
 
 def _remember_usage(state: RunState, config: AppConfig, ctx: StageContext, state_root: Path) -> None:
@@ -596,7 +684,7 @@ def _run_stages(
     for stage in selected:
         if stage == "d9":
             continue
-        if stage == "d4" and resume:
+        if stage in {"d4", "d6"} and resume and not reran:
             partial = store.load_partial(
                 stage,
                 repo=state.repo,
@@ -690,14 +778,14 @@ def _run_id(repo: Path, config: AppConfig) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def _apply_budget_env(config: AppConfig) -> AppConfig:
+def _apply_budget_env(config: AppConfig, *, max_calls: int | None = None) -> AppConfig:
     """Let an operator raise the pool and the ceilings without a config file."""
 
     budgets: dict[str, object] = {}
     model: dict[str, object] = {}
     workers = os.environ.get("SILENTBLUE_WORKERS", "").strip()
     units = os.environ.get("SILENTBLUE_MAX_UNITS", "").strip()
-    calls = os.environ.get("SILENTBLUE_MAX_CALLS", "").strip()
+    calls = str(max_calls) if max_calls is not None else os.environ.get("SILENTBLUE_MAX_CALLS", "").strip()
     cost = os.environ.get("SILENTBLUE_MAX_COST_USD", "").strip()
     try:
         if workers:
@@ -711,10 +799,20 @@ def _apply_budget_env(config: AppConfig) -> AppConfig:
     except ValueError as exc:
         raise UsageError("SILENTBLUE_WORKERS, MAX_UNITS, MAX_CALLS, and MAX_COST_USD must be numbers") from exc
     updated = config
-    if budgets:
-        updated = updated.model_copy(update={"budgets": updated.budgets.model_copy(update=budgets)})
-    if model:
-        updated = updated.model_copy(update={"model": updated.model.model_copy(update=model)})
+    # model_copy skips validation, so check overrides against the config file's limits.
+    try:
+        if budgets:
+            checked = type(updated.budgets).model_validate({**updated.budgets.model_dump(), **budgets})
+            updated = updated.model_copy(update={"budgets": checked})
+        if model:
+            checked_model = type(updated.model).model_validate({**updated.model.model_dump(), **model})
+            updated = updated.model_copy(update={"model": checked_model})
+    except ValidationError as exc:
+        names = {"workers": "SILENTBLUE_WORKERS", "max_units": "SILENTBLUE_MAX_UNITS",
+                 "max_calls": "SILENTBLUE_MAX_CALLS", "max_cost_usd": "SILENTBLUE_MAX_COST_USD"}
+        error = exc.errors()[0]
+        field_name = str(error["loc"][0]) if error["loc"] else ""
+        raise UsageError(f"{names.get(field_name, field_name)}: {error['msg']}") from None
     return updated
 
 
@@ -818,6 +916,11 @@ def _run_verify_pass(
     label = f"{v_model.provider}/{v_model.name}" if v_model.name else v_model.provider
     threat_card = _threat_card(root, state_root, output_dir=output_dir, cwd=cwd)
     v_ctx.note_progress(stage="verify", units_done=0, units_total=max(len(state.findings), 1))
+
+    def checkpoint(rows) -> None:
+        kept = ctx.stamp(state.model_copy(update={"findings": rows, "verify_status": "partial"}))
+        ctx.store.save_verified(kept)
+
     verified, summary = verify_findings(
         root,
         list(state.findings),
@@ -825,10 +928,11 @@ def _run_verify_pass(
         scope=state.scope,
         threat_card=threat_card,
         model_label=label,
+        on_checkpoint=None if separate or ctx.store is None else checkpoint,
     )
     if separate:
         ctx.absorb(v_ctx)
-    return ctx.stamp(
+    state = ctx.stamp(
         state.model_copy(
             update={
                 "findings": verified,
@@ -837,6 +941,9 @@ def _run_verify_pass(
             }
         )
     )
+    if ctx.store is not None:
+        ctx.store.save_verified(state)
+    return state
 
 
 def _prepare_model(config: AppConfig) -> AppConfig:

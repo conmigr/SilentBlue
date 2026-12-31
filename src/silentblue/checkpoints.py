@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -13,6 +14,23 @@ from pydantic import ValidationError
 from silentblue.models import CheckpointEnvelope, RunState, StageName
 
 logger = logging.getLogger(__name__)
+
+
+def _replace(path: Path, text: str) -> None:
+    """Write beside the file and swap it in, so an interruption keeps the last good copy."""
+
+    scratch = path.with_suffix(".tmp")
+    scratch.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(scratch, path)
+            return
+        except PermissionError:  # Windows: another reader briefly holds the file
+            if attempt == 4:
+                path.write_text(text, encoding="utf-8")
+                scratch.unlink(missing_ok=True)
+                return
+            time.sleep(0.05)
 
 
 class CheckpointStore:
@@ -30,11 +48,29 @@ class CheckpointStore:
     def save(self, stage: StageName, state: RunState, complete: bool = True) -> None:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         envelope = CheckpointEnvelope(stage=stage, state=state, complete=complete)
-        path = self.checkpoint_dir / f"{stage}.json"
-        path.write_text(
-            json.dumps(envelope.model_dump(mode="json"), indent=2) + "\n",
-            encoding="utf-8",
-        )
+        _replace(self.checkpoint_dir / f"{stage}.json", json.dumps(envelope.model_dump(mode="json"), indent=2) + "\n")
+
+    def save_verified(self, state: RunState) -> None:
+        """Keep verification progress, which runs after the last stage checkpoint."""
+
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        _replace(self.run_dir / "verified.json", state.model_dump_json())
+
+    def load_verified(self) -> RunState | None:
+        try:
+            return RunState.model_validate_json((self.run_dir / "verified.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def saved_version(self) -> str:
+        """Version that wrote these checkpoints, even when they can no longer be used."""
+
+        for path in sorted(self.checkpoint_dir.glob("d*.json")):
+            try:
+                return str(json.loads(path.read_text(encoding="utf-8"))["state"]["tool_version"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return ""
 
     def load(
         self,

@@ -66,25 +66,28 @@ def run_access_review(state: RunState, ctx: StageContext) -> RunState:
     result = analyze(repo, [f.path for f in state.scope.files], ctx.config.scope)
     candidates = _candidates(result, state.review_paths)
     reviews = dict(state.access_reviews)
+    left = [c for c in candidates if c.key not in reviews]
     later = None
-    if len(candidates) > reserved_calls(len(candidates), ctx.config.model.max_calls, budgets.access_review_share):
-        from silentblue.assess import extra_section_calls
+    if len(left) > reserved_calls(len(left), ctx.config.model.max_calls, budgets.access_review_share):
+        from silentblue.assess import extra_section_calls, retryable_units
 
+        done = set(state.reviewed_units) - set(retryable_units(state))
+        open_units = [u for u in state.units if u.unit_id not in done]
         sizes = {f.path: f.size for f in state.scope.files}
-        sections = extra_section_calls(repo, sizes, state.review_paths, budgets.max_files_per_unit,
-                                       budgets.max_excerpt_bytes, budgets.max_sections_per_file)
-        later = later_calls(len(state.units), sections)
-    allowance = reserved_calls(len(candidates), ctx.config.model.max_calls, budgets.access_review_share, later) - len(reviews)
-    todo = [c for c in candidates if c.key not in reviews][: max(0, allowance)]
+        sections = sum(extra_section_calls(repo, sizes, u.paths, max(1, len(u.paths)),
+                                           budgets.max_excerpt_bytes, budgets.max_sections_per_file) for u in open_units)
+        later = later_calls(len(open_units), sections)
+    allowance = reserved_calls(len(left), ctx.config.model.max_calls, budgets.access_review_share, later)
+    todo = left[:allowance]
     if not todo:
         return state
     prompt = load_prompt("assess-access", repo=repo)
     card = _threat_card(repo, _state_dir(ctx), output_dir=getattr(ctx, "output_dir", None), cwd=getattr(ctx, "cwd", None))
     cost_cap = budgets.max_cost_usd * budgets.access_review_share if budgets.max_cost_usd is not None else None
-    ctx.note_status(f"access review: {len(todo)} of {len(candidates)} unresolved entry points")
+    ctx.note_status(f"access review: {len(todo)} of {len(left)} unresolved entry points")
 
     def worker(item: Checked):
-        if cost_cap is not None and ctx.spent_usd >= cost_cap:
+        if cost_cap is not None and ctx.spent_now() >= cost_cap:
             return item, None, []
         packet, shown = path_packet(result, item, _PACKET_BYTES)
         raw = ctx.complete(prompt.system, prompt.render_user(threat_card=card, packet=packet))

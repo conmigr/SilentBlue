@@ -382,6 +382,11 @@ class RunState(BaseModel):
     review_partial: dict[str, int] = Field(default_factory=dict)
     # Entry key -> outcome of the access review: "ok", "gap", "public", or "unknown: ...".
     access_reviews: dict[str, str] = Field(default_factory=dict)
+    # Progress inside a stage the budget cut short, so a resume does not pay for it again.
+    # Unit id -> review rounds already read (the first excerpt, then later sections).
+    review_rounds: dict[str, int] = Field(default_factory=dict)
+    refute_done: list[str] = Field(default_factory=list)
+    miss_done: list[str] = Field(default_factory=list)
     reach_applied: bool = False
     verify_status: str = ""
     verification_summary: VerificationSummary | None = None
@@ -578,7 +583,8 @@ class ModelConfig(BaseModel):
     api_key: str = ""
     name: str = ""
     timeout_s: int = Field(default=60, ge=1, le=300)
-    max_calls: int = Field(default=40, ge=1, le=10_000)
+    # No upper bound: a large repository can need more than any fixed ceiling.
+    max_calls: int = Field(default=40, ge=1)
 
 
 class BudgetConfig(BaseModel):
@@ -594,7 +600,7 @@ class BudgetConfig(BaseModel):
     # Share of the call budget reserved for the access-control review. 0 turns it off.
     access_review_share: float = Field(default=0.25, ge=0, le=1)
     workers: int = Field(default=4, ge=1, le=32)
-    max_cost_usd: float | None = Field(default=None, ge=0)
+    max_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class AppConfig(BaseModel):

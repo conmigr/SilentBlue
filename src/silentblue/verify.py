@@ -156,6 +156,7 @@ def verify_findings(
     scope: ScopeResult | None = None,
     threat_card: str = "No accepted threat model.",
     model_label: str = "",
+    on_checkpoint=None,
 ) -> tuple[list[Finding], VerificationSummary]:
     """Run two-pass verification (cluster sampling, then individual + latent audit)."""
 
@@ -189,6 +190,11 @@ def verify_findings(
         for cid, indices in sorted(by_cluster.items(), key=lambda pair: (-len(pair[1]), pair[0]))
         if len(indices) >= _CLUSTER_MIN
     ]
+    # A cluster with any verdict was decided by an earlier pass; finish its members one by one.
+    for _cid, indices in cluster_jobs:
+        if _decided(indices, by_id):
+            split_indices.update(indices)
+    cluster_jobs = [job for job in cluster_jobs if job[1][0] not in split_indices]
     _note_verify_progress(
         ctx,
         stage="verify clusters",
@@ -266,6 +272,8 @@ def verify_findings(
         if updated is not None:
             by_id[idx] = updated
         individual_done += 1
+        if on_checkpoint is not None and individual_done % 20 == 0:
+            on_checkpoint([by_id[i] for i in range(len(items))])
         finding = by_id.get(idx)
         label = f"{finding.file}:{finding.line}" if finding is not None else f"#{idx}"
         step = max(1, len(target_indices) // 20) if target_indices else 1
@@ -309,20 +317,38 @@ def verify_workload(repo: Path, findings: list[Finding]) -> tuple[int, int, int]
     """
 
     items = assign_clusters(list(findings))
+    by_id = dict(enumerate(items))
     by_cluster: dict[str, list[int]] = defaultdict(list)
     for idx, item in enumerate(items):
         if not _skip_cluster(repo, item):
             by_cluster[item.cluster_id].append(idx)
-    groups = [g for g in by_cluster.values() if len(g) >= _CLUSTER_MIN]
+    every = [g for g in by_cluster.values() if len(g) >= _CLUSTER_MIN]
+    groups = [g for g in every if not _decided(g, by_id)]
+    decided = {idx for g in every if _decided(g, by_id) for idx in g}
     clustered = {idx for g in groups for idx in g}
     single = split = 0
     for idx, item in enumerate(items):
-        if item.verification is None and _eligible_individual(item, False):
+        if idx in decided:
+            single += item.verification is None and _eligible_individual(item, True)
+        elif item.verification is None and _eligible_individual(item, False):
             if idx in clustered:
                 split += 1
             else:
                 single += 1
     return len(groups), single, split
+
+
+def _calls_needed(root: Path, scope, config, state_root: Path, findings: list[Finding]) -> int:
+    from silentblue.budget import plan_verify
+
+    try:
+        return plan_verify(root, scope, config, state_root, findings).recommended
+    except Exception:
+        return 0
+
+
+def _decided(indices: list[int], by_id: dict[int, Finding]) -> bool:
+    return any(by_id[idx].verification is not None for idx in indices)
 
 
 def _note_verify_progress(
@@ -449,6 +475,7 @@ def run_verify(
     on_progress=None,
     on_usage=None,
     stop_event=None,
+    max_calls: int | None = None,
 ) -> VerifyResult:
     """Verify an existing ``findings.json`` and rewrite reports with verification output."""
 
@@ -462,7 +489,7 @@ def run_verify(
     try:
         root = _require_repo(repo)
         load_operator_env(root, work)
-        config = _apply_budget_env(load_config(config_path, work, root, "assess"))
+        config = _apply_budget_env(load_config(config_path, work, root, "assess"), max_calls=max_calls)
         config = config.model_copy(update={"verify": "on"})
         v_model = verify_model_config(config.model)
         config = config.model_copy(update={"model": v_model})
@@ -568,11 +595,13 @@ def run_verify(
             status=summary.status,
             dismissed=summary.dismissed,
             call_failures=list(ctx.call_failures),
-            budget_exhausted=ctx.budget_exhausted,
+            budget_exhausted=ctx.budget_exhausted or ctx.cost_cap_hit() is not None,
+            cost_cap=ctx.cost_cap_hit(),
             owner_stopped=stop_event is not None and stop_event.is_set(),
             workers=config.budgets.workers,
             max_calls=config.model.max_calls,
             repo=str(root),
+            calls_needed=_calls_needed(root, scope, config, state_root, verified_findings) if summary.status == "partial" else 0,
         )
         return VerifyResult(
             exit_code=exit_code,

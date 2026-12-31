@@ -61,8 +61,11 @@ Inside `run`:
 
 - `/scan assess`, `/scan resume`, and `/verify` measure that run first and ask before raising `max_calls` or changing `workers`. Rows marked `~` are assumptions; earlier runs refine them through `budget-history.json` in the state directory.
 - Answer `yes` when asked to apply recommendations, or type `/budget apply`. Applying never lowers `max_calls`.
-- If a run still runs out of calls, the session measures what is left and offers a budget for it. A resume budget includes the calls already spent.
-- Or set one value: `/budget max_calls 2500`, `/budget workers 8`.
+- If a run still runs out of calls, the session reports where it stopped, measures what is left, and asks how many more calls to allow.
+- Or set one value: `/budget max_calls 2500`, `/budget workers 8`. `max_calls` has no upper limit; workers range from 1 to 32. `SILENTBLUE_MAX_CALLS` and `model.max_calls` in a config file follow the same rule.
+- `max_calls` applies to each invocation. Every `/scan resume` and `/verify` starts again from zero and skips finished work. `/scan resume 500` or `--max-calls 500` sets the allowance for that one invocation.
+- `nothing to resume` means there is no saved assess run for this repository and model, or it was saved by another version of Silent Blue. No calls are made. Start a new assess scan.
+- `SILENTBLUE_MAX_COST_USD` (or `budgets.max_cost_usd`) is an optional dollar ceiling for each invocation. It needs a model with known prices.
 - Recommended workers stop at 12. Most provider accounts time out or rate limit above about a dozen parallel calls; when they do, the live line shows `failed N (last: timeout)` and the Outcome block says to lower workers. The next budget offer also lowers them. A value set with `/budget workers` is kept for the session.
 - On a repository with 1,000 or more review files, the advice also warns that a full assess can add thousands of unchecked model findings. Accepting a threat model first narrows assess to changed and cited files.
 - `/budget save` writes the current process values to `~/.silentblue/.env` for later sessions.

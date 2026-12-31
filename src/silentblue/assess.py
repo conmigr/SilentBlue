@@ -205,6 +205,7 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
 
     state = run_access_review(state, ctx)
     partial = dict(state.review_partial)
+    rounds = dict(state.review_rounds)
     findings = list(state.findings)
     dropped = list(state.dropped)
     retry = set(retryable_units(state))
@@ -242,11 +243,15 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
 
     def worker(unit: WorkUnit) -> tuple[str, list[Finding], list[DroppedFinding], list[str], list[str], str]:
         ctx._local.partial = {}
+        ctx._local.rounds = rounds.get(unit.unit_id, 0)
         outcome = _review_unit(repo, unit, ctx, carried, known_rows, state.run_id)
         with ctx._lock:
             for path in unit.paths:
                 partial.pop(path, None)
             partial.update(ctx._local.partial)
+            rounds.pop(unit.unit_id, None)
+            if outcome[5] == "budget" and ctx._local.rounds:
+                rounds[unit.unit_id] = ctx._local.rounds
         return outcome
 
     for unit_id, found, lost, cleared, confirmed, status in _map_work(ctx, pending, worker):
@@ -290,6 +295,7 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
                     "review_stop": review_stop,
                     "cleared_keys": cleared_keys,
                     "review_partial": dict(partial),
+                    "review_rounds": dict(rounds),
                 }
             )
         )
@@ -306,6 +312,7 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
                 "review_stop": review_stop,
                 "cleared_keys": cleared_keys,
                 "review_partial": dict(partial),
+                "review_rounds": dict(rounds),
             }
         )
     )
@@ -372,12 +379,19 @@ def run_d6(state: RunState, ctx: StageContext) -> RunState:
     if ctx.config.verify in {"auto", "on"}:
         # Second-layer verifier runs after reachability and clustering in D8/report.
         state = state.model_copy(update={"refute_status": "finished"})
-    else:
+    elif state.refute_status != "finished":
         state = _refute_open(state, ctx, None)
         if state.refute_status != "finished":
             return ctx.stamp(state.model_copy(update={"miss_status": "not_started"}))
     state = _miss_clean(state, ctx)
+    if state.miss_status == "finished":
+        state = state.model_copy(update={"refute_done": [], "miss_done": []})
     return ctx.stamp(state)
+
+
+def _save_d6(ctx: StageContext, state: RunState) -> None:
+    if ctx.store is not None:
+        ctx.store.save("d6", state, complete=False)
 
 
 def _map_work(ctx: StageContext, items: list, worker):
@@ -422,9 +436,14 @@ def _review_unit(
     excerpts = _excerpts(repo, unit.paths, ctx.config.budgets.max_excerpt_bytes)
     if not excerpts:
         return unit.unit_id, [], [], [], [], "skipped:no excerpt"
-    found, lost, cleared, confirmed, status = _one_review(
-        repo, unit, ctx, carried, known_rows, run_id
-    )
+    # Rounds an earlier invocation finished; their findings are already saved.
+    start = getattr(ctx._local, "rounds", 0)
+    if start:
+        found, lost, cleared, confirmed, status = [], [], [], [], "read"
+    else:
+        found, lost, cleared, confirmed, status = _one_review(
+            repo, unit, ctx, carried, known_rows, run_id
+        )
     if status != "read" and status != "budget":
         found, lost, cleared, confirmed, status = _one_review(
             repo, unit, ctx, carried, known_rows, run_id
@@ -432,12 +451,15 @@ def _review_unit(
     if status == "read":
         budgets = ctx.config.budgets
         sections, unread = _later_sections(repo, unit.paths, budgets.max_excerpt_bytes, budgets.max_sections_per_file)
-        for text, starts in sections:
+        for number, (text, starts) in enumerate(sections, start=1):
+            if number < start:
+                continue
             more, gone, clear, confirm, later = _one_review(repo, unit, ctx, carried, known_rows, run_id, text)
             if later in {"unparsed", "failed"}:
                 more, gone, clear, confirm, later = _one_review(repo, unit, ctx, carried, known_rows, run_id, text)
             if later == "budget":
                 # Leave the unit open so a resume reads the rest of these files.
+                ctx._local.rounds = number
                 return unit.unit_id, found, lost, cleared, confirmed, "budget"
             if later != "read":
                 for path, first in starts.items():
@@ -551,20 +573,29 @@ def _refute_open(state: RunState, ctx: StageContext, only: set[tuple[str, int, s
     repo = Path(state.repo)
     findings = list(state.findings)
     dropped = list(state.dropped)
+    done = dict.fromkeys(state.refute_done)
+
+    def snapshot(status: str) -> RunState:
+        return _stamped(ctx, findings, dropped, state.model_copy(update={"refute_done": list(done)}), refute=status)
+
     for finding in list(findings):
         key = (finding.file, finding.line, finding.rule_id)
+        mark = "|".join(map(str, key))
         if only is not None and key not in only:
             continue
-        if not _refutable(finding):
+        if mark in done or not _refutable(finding):
             continue
         if ctx.should_stop():
-            return _stamped(ctx, findings, dropped, state, refute="stopped")
+            return snapshot("stopped")
         raw = ctx.complete(_system_prompt(repo), _refute_prompt(finding, repo=repo))
         _store_reply(ctx, repo, state.run_id, raw if raw is not None else "(no reply)")
         if raw is None:
             if getattr(ctx._local, "refused", False) or ctx.budget_exhausted or ctx.should_stop():
-                return _stamped(ctx, findings, dropped, state, refute="stopped")
+                return snapshot("stopped")
             continue
+        if only is None and len(done) % 10 == 9:
+            _save_d6(ctx, snapshot("stopped").model_copy(update={"miss_status": "not_started"}))
+        done[mark] = None
         decision = _read_refute(raw)
         if decision is None or decision[0] != "close":
             continue
@@ -573,7 +604,7 @@ def _refute_open(state: RunState, ctx: StageContext, only: set[tuple[str, int, s
             continue
         findings = [item for item in findings if (item.file, item.line, item.rule_id) != key]
         dropped.append(DroppedFinding(rule_id=finding.rule_id, file=finding.file, line=finding.line, reason=reason))
-    return _stamped(ctx, findings, dropped, state, refute="finished")
+    return snapshot("finished")
 
 
 def _blocks_miss(finding: Finding) -> bool:
@@ -621,17 +652,23 @@ def _miss_clean(state: RunState, ctx: StageContext) -> RunState:
     """One pass over product files that are still open for missed-control review."""
 
     repo = Path(state.repo)
-    clean = miss_paths(repo, state.scope, _successfully_read(state), state.findings, ctx.config.scope)
-    if not clean:
+    seen = set(state.miss_done)
+    clean = [p for p in miss_paths(repo, state.scope, _successfully_read(state), state.findings, ctx.config.scope)
+             if p not in seen]
+    if not clean and not seen:
         return state.model_copy(update={"miss_status": "finished"})
     findings = list(state.findings)
     dropped = list(state.dropped)
     added: list[tuple[str, int, str]] = []
+    covered = list(state.miss_done)
+
+    def snapshot(status: str) -> RunState:
+        return _stamped(ctx, findings, dropped, state.model_copy(update={"miss_done": list(covered)}), miss=status)
+
     per_unit = max(1, ctx.config.budgets.max_files_per_unit)
     for start in range(0, len(clean), per_unit):
         if ctx.should_stop():
-            state = _stamped(ctx, findings, dropped, state, miss="stopped")
-            return state
+            return snapshot("stopped")
         chunk = clean[start : start + per_unit]
         unit = WorkUnit(
             unit_id=f"miss{start}",
@@ -643,16 +680,23 @@ def _miss_clean(state: RunState, ctx: StageContext) -> RunState:
         _store_reply(ctx, repo, state.run_id, raw if raw is not None else "(no reply)")
         if raw is None:
             if getattr(ctx._local, "refused", False) or ctx.budget_exhausted or ctx.should_stop():
-                return _stamped(ctx, findings, dropped, state, miss="stopped")
+                return snapshot("stopped")
             continue
         parsed = _read_review(raw)
-        if parsed is None:
-            continue
-        observations, _clears, _confirms = parsed
-        new = [f for f in (_observation_to_finding(repo, unit, item) for item in observations) if f is not None]
-        added.extend(_add_new(findings, new))
-    state = _stamped(ctx, findings, dropped, state, miss="finished")
-    if not added or ctx.config.verify in {"auto", "on"}:
+        covered.extend(chunk)
+        if parsed is not None:
+            observations, _clears, _confirms = parsed
+            new = [f for f in (_observation_to_finding(repo, unit, item) for item in observations) if f is not None]
+            added.extend(_add_new(findings, new))
+        if (start // per_unit) % 10 == 9:
+            _save_d6(ctx, snapshot("stopped"))
+    state = snapshot("finished")
+    if ctx.config.verify in {"auto", "on"}:
+        return state
+    if seen:
+        # Findings an earlier, interrupted pass added still need their critic call.
+        added += [(f.file, f.line, f.rule_id) for f in findings if f.origin == "assessment" and f.file in seen]
+    if not added:
         return state
     judged = _refute_open(state, ctx, set(added))
     if judged.refute_status == "stopped":

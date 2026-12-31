@@ -110,12 +110,12 @@ def recommend_budget(
     density = max(0, finding_count) if finding_count > 0 else max(0, files // _FINDING_DENSITY)
     # Cluster triage: ~1 call per ~16 findings when many share a shape; leftover
     # first-party rows still need individual packets (~1 call per ~5 findings).
-    verify_calls = min(10_000, max(0, density // 16 + density // 5))
+    verify_calls = max(0, density // 16 + density // 5)
     if density and verify_calls < 40:
         verify_calls = min(40, density)
     # The access review takes up to a quarter of the budget; plan for that share.
     access = min(max(0, access_candidates), max(10, (units + retries + miss) // 3))
-    assess_calls = min(10_000, units + retries + miss + max(verify_calls, density // 4) + access + max(0, section_calls))
+    assess_calls = units + retries + miss + max(verify_calls, density // 4) + access + max(0, section_calls)
     workers = _recommend_workers(files)
     needed = max(assess_calls, verify_calls)
     under = current_max_calls < needed or (files >= 80 and current_workers < workers)

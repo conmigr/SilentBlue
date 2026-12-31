@@ -21,6 +21,7 @@ class StageContext:
         self.client = client
         self.model_calls = 0
         self.resumed_calls = 0
+        self.resumed_usd = 0.0
         self.answered_calls = 0
         self.call_failures: list[str] = []
         self.input_tokens = 0
@@ -43,6 +44,7 @@ class StageContext:
         self.on_status: Callable[[str], None] | None = None
         self.on_usage: Callable[[ModelReply | None, str, str, str], None] | None = None
         self.absorbed = False
+        self.cost_stopped: float | None = None
         self.store = None
         self.output_dir = None
         self.cwd = None
@@ -121,15 +123,34 @@ class StageContext:
             self.end_work(work_id)
         return self._record(reply)
 
+    def cost_cap_hit(self) -> float | None:
+        """The dollar ceiling when it, and not max_calls, is what stops new calls."""
+
+        with self._lock:
+            if self.cost_stopped is not None:
+                return self.cost_stopped
+            cap = self.config.budgets.max_cost_usd
+            if cap is None or self.calls_now() >= self.config.model.max_calls:
+                return None
+            return cap if self.usage_known and self.spent_priced and self.spent_now() >= cap else None
+
+    def calls_now(self) -> int:
+        """Calls made by this invocation. Each resume has its own allowance."""
+
+        return self.model_calls - self.resumed_calls
+
+    def spent_now(self) -> float:
+        return self.spent_usd - self.resumed_usd
+
     def _blocked(self) -> bool:
         if self.stop_event is not None and self.stop_event.is_set():
             return True
-        if self.model_calls >= self.config.model.max_calls:
+        if self.calls_now() >= self.config.model.max_calls:
             return True
         cap = self.config.budgets.max_cost_usd
         if cap is None or not self.usage_known or not self.spent_priced:
             return False
-        return self.spent_usd >= cap
+        return self.spent_now() >= cap
 
     def spent(self) -> float | None:
         """USD summed call by call, or None when any call could not be priced."""
@@ -139,6 +160,8 @@ class StageContext:
     def absorb(self, other: StageContext) -> None:
         """Add another context's calls, such as a verify pass on a different model."""
 
+        mine = self.cost_cap_hit()
+        self.cost_stopped = mine if mine is not None else other.cost_cap_hit()
         self.absorbed = True
         self.budget_exhausted = self.budget_exhausted or other.budget_exhausted
         self.model_calls += other.model_calls
@@ -174,6 +197,7 @@ class StageContext:
                 self.spent_priced = False
         else:
             self.spent_usd = max(self.spent_usd, state.spent_usd)
+            self.resumed_usd = self.spent_usd
         self.usage_known = self.usage_known and state.usage_known
         self.degraded = self.degraded or state.degraded
 
