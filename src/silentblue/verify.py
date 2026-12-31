@@ -18,6 +18,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from silentblue import __version__
+from silentblue.access import analyze, cites_control, is_access_finding, path_for, path_packet, path_refs
 from silentblue.assess import _map_work
 from silentblue.cluster import assign_clusters, distribution
 from silentblue.config import load_config
@@ -39,6 +40,7 @@ from silentblue.models import (
     VerifyResult,
     VerifyVerdict,
 )
+from silentblue.outcome import verify_outcome
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.prompts import render_prompt
 from silentblue.reach import _POSTURE_RULES, product_gap
@@ -300,6 +302,29 @@ def verify_findings(
     return final, summary
 
 
+def verify_workload(repo: Path, findings: list[Finding]) -> tuple[int, int, int]:
+    """Calls ``verify_findings`` makes: (clusters, single findings, clustered product findings).
+
+    The last group is checked one by one only when its cluster is split.
+    """
+
+    items = assign_clusters(list(findings))
+    by_cluster: dict[str, list[int]] = defaultdict(list)
+    for idx, item in enumerate(items):
+        if not _skip_cluster(repo, item):
+            by_cluster[item.cluster_id].append(idx)
+    groups = [g for g in by_cluster.values() if len(g) >= _CLUSTER_MIN]
+    clustered = {idx for g in groups for idx in g}
+    single = split = 0
+    for idx, item in enumerate(items):
+        if item.verification is None and _eligible_individual(item, False):
+            if idx in clustered:
+                split += 1
+            else:
+                single += 1
+    return len(groups), single, split
+
+
 def _note_verify_progress(
     ctx: StageContext,
     *,
@@ -337,6 +362,12 @@ def build_packet(
     sections: list[str] = []
     portable = finding.file.replace("\\", "/")
     lines = _read_lines(repo, portable)
+    if is_access_finding(finding) and lines is not None:
+        lead, lead_shown = _access_sections(repo, finding, scope_paths, max_bytes // 2)
+        if lead:
+            sections.append(lead)
+            shown |= lead_shown
+            radius = min(radius, 20)
     func_name = ""
     if lines is not None:
         start = max(1, finding.line - radius)
@@ -383,6 +414,25 @@ def build_packet(
     if len(text) > max_bytes:
         text = text[:max_bytes] + "\n... (packet truncated)"
     return text, shown
+
+
+def _access_sections(repo: Path, finding: Finding, scope_paths: list[str], budget: int) -> tuple[str, set[tuple[str, int]]]:
+    """The request path behind an access-control finding, including callback registrations."""
+
+    refs = path_refs(finding.description)
+    files = sorted({*scope_paths, finding.file, *(f for f, _ in refs)})
+    result = analyze(repo, files)
+    item = path_for(result, finding.file, finding.line)
+    if item is not None:
+        packet, shown = path_packet(result, item, max(3000, budget))
+        return f"--- request path ---\n{packet}", shown
+    shown = set()
+    blocks = []
+    for file, line in refs[:5]:
+        lines = _read_lines(repo, file)
+        if lines and 1 <= line <= len(lines):
+            blocks.append(_format_block(file, lines, max(1, line - 5), min(len(lines), line + 15), shown, label="request path"))
+    return "\n\n".join(blocks), shown
 
 
 def run_verify(
@@ -457,6 +507,14 @@ def run_verify(
             threat_card=threat_card,
             model_label=model_label,
         )
+        from silentblue.budget import overloaded, record_history
+
+        if overloaded(ctx.call_failures, ctx.model_calls):
+            from silentblue.runner import _budget_config
+
+            main = _budget_config(root, config_path, work).model
+            record_history(state_root, root, model=f"{main.provider}/{main.name}",
+                           workers=config.budgets.workers, overloaded=True)
         now = datetime.now(timezone.utc)
         new_calls = report.metrics.model_calls + ctx.model_calls
         new_in = report.metrics.input_tokens + ctx.input_tokens
@@ -469,6 +527,7 @@ def run_verify(
             model_name=resolved_spec.name,
             usage_known=ctx.usage_known,
             made_calls=ctx.model_calls > 0,
+            spent_usd=ctx.spent(),
         )
         updated_metrics = report.metrics.model_copy(
             update={
@@ -505,9 +564,21 @@ def run_verify(
             f"release gate: {open_gaps} product {'gap' if open_gaps == 1 else 'gaps'}"
         )
         exit_code = 1 if (open_gaps > 0 or summary.status == "partial") else 0
+        shared = dict(
+            status=summary.status,
+            dismissed=summary.dismissed,
+            call_failures=list(ctx.call_failures),
+            budget_exhausted=ctx.budget_exhausted,
+            owner_stopped=stop_event is not None and stop_event.is_set(),
+            workers=config.budgets.workers,
+            max_calls=config.model.max_calls,
+            repo=str(root),
+        )
         return VerifyResult(
             exit_code=exit_code,
             message=msg,
+            outcome=verify_outcome(report.findings, verified_findings, surface="session", **shared),
+            outcome_cli=verify_outcome(report.findings, verified_findings, surface="cli", **shared),
             finding_count=len(verified_findings),
             product_gaps=open_gaps,
             model_calls=ctx.model_calls,
@@ -525,6 +596,8 @@ def _skip_cluster(repo: Path, item: Finding) -> bool:
         return True
     if (item.role or path_role(item.file)) == "specimen":
         return True
+    if is_access_finding(item) and (item.role or path_role(item.file)) in {"", "product"}:
+        return True  # each request path has its own controls
     if item.rule_id == "hardcoded-secret" and _is_live_secret_at(repo, item):
         return True
     return False
@@ -677,7 +750,7 @@ def _verify_one(
             finding,
             scope_paths,
             extra_refs=extra,
-            max_bytes=max(8000, ctx.config.budgets.max_excerpt_bytes),
+            max_bytes=max(14000 if is_access_finding(finding) else 8000, ctx.config.budgets.max_excerpt_bytes),
         )
         hypothesis = {
             "case_id": finding.case_id,
@@ -691,6 +764,7 @@ def _verify_one(
             "file": finding.file,
             "line": finding.line,
             "title": finding.title,
+            "description": finding.description[:1500],
             "snippet": finding.snippet,
             "cluster_id": finding.cluster_id,
             "remediation": finding.remediation[:600],
@@ -758,6 +832,11 @@ def _gate_draft(
     if (verdict in _DISMISS_VERDICTS or verdict == "escalated_from_latent") and not refs:
         verdict = "needs_verification"
         missing = missing or "Verifier cited no verified file:line from the supplied evidence packet."
+
+    if verdict in {"false_positive_pattern", "low_risk_hygiene"} and is_access_finding(finding):
+        if not any(cites_control(repo, finding, ref.file, ref.line) for ref in refs):
+            verdict = "needs_verification"
+            missing = missing or "Dismissing an access-control finding needs a cited line that enforces the control."
 
     # Validate optional CVSS:3.1 vector deterministically; discard invalid vectors.
     vector = draft.proposed_cvss_vector.strip()
@@ -960,7 +1039,9 @@ def _find_callers(
 ) -> list[tuple[str, int, str]]:
     if len(func_name) < 2 or func_name in {"main", "init", "run", "get", "set", "new", "New"}:
         return []
-    pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(")
+    # A bare reference counts too: callbacks and URL tables pass the function itself.
+    name = re.escape(func_name)
+    pattern = re.compile(rf"\b{name}\s*\(|[(,=\[:]\s*(?:[\w.]+\.)?{name}\s*[,)\]]")
     hits: list[tuple[str, int, str]] = []
     for relative in scope_paths[:400]:
         portable = relative.replace("\\", "/")

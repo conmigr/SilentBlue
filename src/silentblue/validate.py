@@ -202,7 +202,12 @@ def _review_case(repo: Path, ctx: StageContext, case: RemediationCase) -> Remedi
             return case.model_copy(update={"validation": record})
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(patched, encoding="utf-8", newline="\n")
-        cleared = _detector_cleared(temp_root, relative, case.rule_id, case.control_family)
+        from silentblue.access import ACCESS_RULES
+
+        if case.rule_id in ACCESS_RULES:
+            cleared = _access_cleared(repo, ctx, relative, patched, case)
+        else:
+            cleared = _detector_cleared(temp_root, relative, case.rule_id, case.control_family)
         votes = _panel(ctx, case, destination, relative)
     verdict = host_verdict([item.vote for item in votes])
     reason = ""
@@ -267,6 +272,26 @@ def _panel(
     return votes
 
 
+def _access_cleared(repo: Path, ctx: StageContext, relative: str, patched: str, case: RemediationCase) -> bool:
+    """Access checks span files, so re-run them over the repository with the patch applied."""
+
+    from silentblue.access import analyze, analyze_sources
+    from silentblue.scope import collect_scope
+
+    scope = collect_scope(repo, ctx.config.scope, extra_exclude_dirs={ctx.config.output.dirname})
+    before = analyze(repo, [f.path for f in scope.files], ctx.config.scope)
+    texts = {p: s.text for p, s in before.inventory.sources.items()}
+    texts[relative] = patched
+    after = analyze_sources(texts)
+
+    def count(result) -> int:
+        return sum(1 for g in result.gaps if g.rule == case.rule_id)
+
+    if case.status == "applied":
+        return not any(g.rule == case.rule_id and g.file == relative for g in after.gaps)
+    return count(after) < count(before)
+
+
 def _detector_cleared(root: Path, relative: str, rule_id: str, family: str) -> bool:
     path = root / relative
     scope = ScopeResult(
@@ -280,6 +305,9 @@ def _detector_cleared(root: Path, relative: str, rule_id: str, family: str) -> b
     )
     findings, _dropped = detect(root, scope)
     if rule_id.startswith("assessment-"):
+        from silentblue.access import ACCESS_RULES
+
+        findings = [item for item in findings if item.rule_id not in ACCESS_RULES]
         return not any(item.control_family == family for item in findings)
     return not any(item.rule_id == rule_id for item in findings)
 

@@ -58,8 +58,12 @@ _COMMANDS = frozenset(
         "/skills",
         "/prompts",
         "/triage",
+        "/stop",
         "/quit",
     }
+)
+_HELP_TOPICS = frozenset(
+    {"", "scan", "rescan", "findings", "model", "pipeline", "budget", "verify", "results"}
 )
 _PHRASES: tuple[tuple[str, str], ...] = (
     ("help", "/help"),
@@ -150,6 +154,14 @@ _PHRASES: tuple[tuple[str, str], ...] = (
     ("verify findings", "/verify"),
     ("triage", "/triage"),
     ("show triage", "/triage"),
+    ("stop", "/stop"),
+    ("stop scan", "/stop"),
+    ("stop verify", "/stop"),
+    ("cancel scan", "/stop"),
+    ("what happened", "/help results"),
+    ("explain results", "/help results"),
+    ("explain outcome", "/help results"),
+    ("what does outcome mean", "/help results"),
     ("quit", "/quit"),
     ("exit", "/quit"),
 )
@@ -352,7 +364,7 @@ def _slash(raw: str, lowered: str) -> Decision | None:
         return Decision("tool", command=lowered)
     if lowered == "/help" or lowered.startswith("/help "):
         topic = lowered[5:].strip()
-        if topic in {"", "scan", "rescan", "findings", "model", "pipeline", "budget", "verify"}:
+        if topic in _HELP_TOPICS:
             return Decision("tool", command="/help" if not topic else f"/help {topic}")
         return Decision("refuse", reason="tool")
     if lowered.startswith("/skill "):
@@ -557,7 +569,7 @@ def _allowed(command: str) -> bool:
         return True
     if command == "/help" or command.startswith("/help "):
         topic = command[5:].strip()
-        return topic in {"", "scan", "rescan", "findings", "model", "pipeline", "budget", "verify"}
+        return topic in _HELP_TOPICS
     if command.startswith("/skill "):
         name = command.split(None, 1)[1].strip()
         return _SKILL_NAME.fullmatch(name) is not None

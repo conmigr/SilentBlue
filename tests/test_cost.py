@@ -49,7 +49,8 @@ def test_budget_advice_scales_with_findings_and_flags_default_ceiling():
         current_workers=4,
         current_max_calls=40,
     )
-    assert huge.workers >= 16
+    assert huge.workers == 12
+    assert any("unchecked model findings" in note for note in huge.notes)
     assert huge.verify_calls >= 1000
     assert huge.assess_calls > 40
     assert huge.under_provisioned is True
@@ -152,10 +153,10 @@ def test_thinking_tokens_are_read_when_the_provider_sends_them():
     assert parse_thinking("openai", b"{}") is None
 
 
-def test_gemini_thinking_is_added_to_billable_input():
+def test_gemini_thinking_is_billed_as_output():
     assert billable_tokens(
         provider="gemini", input_tokens=4, output_tokens=2, thinking_tokens=6
-    ) == (10, 2)
+    ) == (4, 8)
     assert billable_tokens(
         provider="openai", input_tokens=11, output_tokens=7, thinking_tokens=3
     ) == (11, 7)

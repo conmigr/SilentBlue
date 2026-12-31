@@ -53,8 +53,17 @@ _POSTURE_RULES = frozenset(
         "ca-bundle-missing",
         "hardcoded-secret",
         "default-credential",
+        "endpoint-missing-auth",
+        "auth-enforced-in-ui-only",
+        "app-auth-not-found",
+        "auth-fails-open",
+        "identity-from-request",
+        "idor-missing-owner-check",
+        "retrieval-without-owner-scope",
     }
 )
+# Raised by the access review against a known request path.
+_MODEL_ACCESS_RULES = frozenset({"assessment-auth-bypass", "assessment-idor", "assessment-data-exposure"})
 _REACH_RULES = frozenset(
     {
         "sql-unparameterized",
@@ -196,6 +205,19 @@ def apply_reach(
         role_cache[relative] = resolved
         return resolved
 
+    from silentblue.access import analyze, is_access_finding
+
+    inventory = []
+
+    def served_by(finding: Finding) -> str:
+        """Handler that reaches an access-control finding, tainted input or not."""
+
+        if not is_access_finding(finding):
+            return ""
+        if not inventory:
+            inventory.append(analyze(root, list(files), scope_config))
+        return inventory[0].entry_for(finding.file, finding.line)
+
     kept: list[Finding] = []
     dropped: list[DroppedFinding] = []
     for finding in findings:
@@ -208,6 +230,7 @@ def apply_reach(
             active_reqs,
             role_for,
             py_paths=py_paths,
+            served_by=served_by,
         )
         if gone is not None:
             dropped.append(gone)
@@ -226,6 +249,7 @@ def _one(
     role_for,
     *,
     py_paths: set[str],
+    served_by=None,
 ) -> tuple[Finding, DroppedFinding | None]:
     if finding.verdict == "already_clear":
         return finding, _drop(finding)
@@ -265,6 +289,12 @@ def _one(
     if finding.line < 1 or finding.line > len(lines):
         return _guard(finding, sources), None
     is_python = finding.file.endswith(".py") or finding.file in py_paths
+    if served_by is not None:
+        handler = served_by(finding)
+        if handler:
+            return _guard(_note_entry(finding, handler), sources), None
+        if finding.rule_id in _MODEL_ACCESS_RULES:
+            return _guard(finding, sources), None
     entry = _entry(text, finding.line, calls, origin=finding.origin, filename=finding.file, is_python=is_python)
     if entry:
         return _guard(_note_entry(finding, entry), sources), None

@@ -441,6 +441,47 @@ RULE_CATALOG: dict[str, RuleContext] = {
             "or exfiltrate records that authorization was meant to isolate."
         ),
     ),
+    "idor-missing-owner-check": RuleContext(
+        description="A caller-supplied identifier reaches a record with no ownership check on the request path.",
+        why=(
+            "Signing in proves who the caller is. Each lookup still has to prove that this caller may use "
+            "this record, or changing the identifier reaches someone else's data (IDOR)."
+        ),
+        impact="A caller can read, change, or delete records that belong to other users or tenants.",
+    ),
+    "endpoint-missing-auth": RuleContext(
+        description="An entry point that reaches application data has no authentication check.",
+        why="Every route, callback, and socket can be called directly, so each one needs a server-side check.",
+        impact="Anyone who can reach the service can use this entry point and the data or actions behind it.",
+    ),
+    "auth-enforced-in-ui-only": RuleContext(
+        description="A login controls what the interface shows, but the server handler does not check the caller.",
+        why="Hiding a screen does not protect the handler behind it. Callers can send requests to the handler directly.",
+        impact="Anyone who can reach the service can skip the login and use the handler and its data.",
+    ),
+    "app-auth-not-found": RuleContext(
+        description="Entry points reach application data and no authentication was found in the repository.",
+        why="If no gateway or proxy in front of the application authenticates callers, these entry points are open.",
+        impact="Without an external control, anyone with network access can use the application and its data.",
+    ),
+    "auth-fails-open": RuleContext(
+        description="An authentication check allows access when it errors or its configuration is missing.",
+        why="An access check should deny by default. Otherwise one mistake in configuration or one fault disables it.",
+        impact="Callers get through without valid credentials for as long as that condition lasts.",
+    ),
+    "identity-from-request": RuleContext(
+        description="The caller's identity or role is read from a value the caller supplies.",
+        why="Identity has to come from a verified session or signed token. Callers can set headers and parameters freely.",
+        impact="A caller can act as another user or grant themselves a higher privilege.",
+    ),
+    "retrieval-without-owner-scope": RuleContext(
+        description="A search over stored user content is not limited to the caller or tenant.",
+        why=(
+            "Similarity and text search return the closest matches in the whole store. Without an owner filter, "
+            "those matches include what other users submitted."
+        ),
+        impact="One user's questions, messages, or documents are shown to other users or passed into their model context.",
+    ),
     "framework-authz-disabled": RuleContext(
         description=(
             "A framework setting turns off authentication or authorization for a controller or route "

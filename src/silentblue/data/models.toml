@@ -1,0 +1,231 @@
+# Silent Blue model catalog.
+#
+# Prices are USD per one million tokens at standard (not batch, fast, or
+# regional) list rates. "default" models are what runs when SILENTBLUE_MODEL is
+# unset. "opt-in" models only run when an operator selects them.
+#
+# Fields:
+#   provider           openai, anthropic, grok, or gemini
+#   tier               default or opt-in
+#   input / output     standard rates; output includes thinking tokens
+#   cached_input       rate for cache hits; unset bills cached tokens at input
+#   cache_write        rate for cache writes; unset bills writes at input
+#   long_threshold     input tokens above which the long rates apply to the
+#                      whole request (OpenAI only)
+#   long_*             long-context rates
+#   context            context window in tokens
+#   max_output         largest output the model accepts, thinking included
+#   efforts            accepted reasoning effort levels; default_effort is the
+#                      level the provider uses when none is sent
+#   typical_output     output tokens per call assumed by pre-run estimates,
+#                      thinking included
+#   daybreak           OpenAI Daybreak program: "blue" when Daybreak Blue
+#                      accepts the model, "none" otherwise
+#   source / checked   where the price came from and when it was read
+#
+# Operators can add or replace entries in ~/.silentblue/models.toml, or in the
+# file named by SILENTBLUE_MODELS_FILE, using the same shape.
+
+[catalog]
+checked = "2026-12-19"
+
+# Defaults. Unchanged behavior and prices.
+
+[models."gpt-6.1-terra"]
+provider = "openai"
+tier = "default"
+input = 1.0
+output = 5.0
+cached_input = 0.05
+long_threshold = 272000
+long_input = 2.0
+long_output = 7.5
+long_cached_input = 0.10
+context = 1050000
+max_output = 128000
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+typical_output = 600
+daybreak = "none"
+source = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-19"
+
+[models."claude-sonnet-5-5"]
+provider = "anthropic"
+tier = "default"
+input = 2.0
+output = 10.0
+cached_input = 0.10
+cache_write = 2.50
+typical_output = 600
+daybreak = "none"
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+checked = "2026-12-19"
+
+[models."grok-4.7"]
+provider = "grok"
+tier = "default"
+input = 2.0
+output = 6.0
+typical_output = 600
+daybreak = "none"
+source = "Silent Blue price table 2026-11-18"
+checked = "2026-11-18"
+
+[models."gemini-4-hydrogen"]
+provider = "gemini"
+tier = "default"
+input = 1.5
+output = 7.5
+efforts = ["low", "medium", "high", "xhigh"]
+typical_output = 600
+daybreak = "none"
+source = "Silent Blue price table 2026-11-18"
+checked = "2026-11-18"
+
+# Opt-in: OpenAI models accepted by Daybreak Blue.
+
+[models."gpt-6-sol"]
+provider = "openai"
+tier = "opt-in"
+input = 2.0
+output = 10.0
+cached_input = 0.20
+long_threshold = 272000
+long_input = 4.0
+long_output = 15.0
+long_cached_input = 0.40
+context = 1050000
+max_output = 128000
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+typical_output = 1500
+daybreak = "blue"
+source = "https://developers.openai.com/api/docs/models/gpt-6-sol"
+checked = "2026-12-19"
+
+[models."gpt-6-luna"]
+provider = "openai"
+tier = "opt-in"
+input = 0.10
+output = 0.50
+cached_input = 0.01
+long_threshold = 272000
+long_input = 0.20
+long_output = 0.75
+long_cached_input = 0.02
+context = 1050000
+max_output = 128000
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+typical_output = 1200
+daybreak = "blue"
+source = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+checked = "2026-12-19"
+
+[models."gpt-5.6-sol"]
+provider = "openai"
+tier = "opt-in"
+input = 5.0
+output = 30.0
+cached_input = 0.50
+long_threshold = 272000
+long_input = 10.0
+long_output = 45.0
+long_cached_input = 1.0
+context = 1050000
+max_output = 128000
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+typical_output = 1500
+daybreak = "blue"
+source = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-19"
+
+[models."gpt-5.6-terra"]
+provider = "openai"
+tier = "opt-in"
+input = 2.0
+output = 12.0
+cached_input = 0.20
+long_threshold = 272000
+long_input = 4.0
+long_output = 18.0
+long_cached_input = 0.40
+context = 1050000
+max_output = 128000
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+typical_output = 1500
+daybreak = "blue"
+source = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-19"
+
+[models."gpt-5.6-luna"]
+provider = "openai"
+tier = "opt-in"
+input = 0.20
+output = 1.20
+cached_input = 0.02
+long_threshold = 272000
+long_input = 0.40
+long_output = 1.80
+long_cached_input = 0.04
+context = 1050000
+max_output = 128000
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+typical_output = 1200
+daybreak = "blue"
+source = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-19"
+
+# Opt-in: Anthropic.
+
+[models."claude-fable-5-2"]
+provider = "anthropic"
+tier = "opt-in"
+input = 8.0
+output = 40.0
+cached_input = 0.20
+cache_write = 10.0
+context = 1000000
+max_output = 128000
+efforts = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "high"
+typical_output = 3000
+daybreak = "none"
+source = "https://platform.claude.com/docs/en/models/fable-5-2/overview"
+checked = "2026-12-19"
+
+# Opt-in: Google. Thinking is billed at the output rate.
+
+[models."gemini-4-carbon"]
+provider = "gemini"
+tier = "opt-in"
+input = 4.0
+output = 20.0
+cached_input = 0.20
+context = 1048576
+max_output = 32768
+efforts = ["low", "medium", "high"]
+default_effort = "medium"
+typical_output = 2000
+daybreak = "none"
+source = "https://aistudio.google.com/docs/models/gemini-4-carbon"
+checked = "2026-12-19"
+
+[models."gemini-4-neon"]
+provider = "gemini"
+tier = "opt-in"
+input = 3.0
+output = 15.0
+cached_input = 0.15
+context = 1048576
+max_output = 65536
+efforts = ["low", "medium", "high", "xhigh"]
+default_effort = "high"
+typical_output = 2500
+daybreak = "none"
+source = "https://aistudio.google.com/docs/openai"
+checked = "2026-12-19"

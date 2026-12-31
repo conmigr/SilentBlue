@@ -248,6 +248,17 @@ def _document(report: FinalReport) -> list[_Block]:
             _Block("p", f"This assessment reported {len(active_product)} {product_noun}."),
         ]
     )
+    unchecked = [
+        item for item in active_product if item.origin == "assessment" and item.verification is None
+    ]
+    if unchecked:
+        blocks.append(
+            _Block(
+                "p",
+                f"{len(unchecked)} of them are unchecked model findings: leads from the model review "
+                "that have not been verified against the code. Run verify to confirm or dismiss them.",
+            )
+        )
     if dismissed:
         blocks.append(
             _Block(
@@ -270,6 +281,7 @@ def _document(report: FinalReport) -> list[_Block]:
     blocks.append(_Block("table", rows=_category_rows(report.findings)))
     blocks.append(_Block("h2", "Scope"))
     blocks.extend(_Block("p", sentence) for sentence in _scope_sentences(report))
+    blocks.extend(_access_blocks(report))
     blocks.append(_Block("h2", "Index"))
     product_count = len(active_product)
     idx_noun = "finding" if product_count == 1 else "findings"
@@ -537,6 +549,45 @@ _DISMISSED_VERIFY = frozenset({"false_positive_pattern", "false_positive_scope",
 
 def _is_verified_dismissed(finding: Finding) -> bool:
     return finding.verification is not None and finding.verification.verdict in _DISMISSED_VERIFY
+
+
+_ACCESS_STATUS = {
+    "gap": "Gap",
+    "not_reviewed": "Not reviewed",
+    "no_data": "Open, no data seen",
+    "public": "Public",
+    "protected": "Protected",
+}
+
+
+def _access_blocks(report: FinalReport) -> list[_Block]:
+    blocks: list[_Block] = []
+    access = report.access
+    if access is not None:
+        blocks += [_Block("h2", "Access control coverage"), _Block("p", f"{access.sentence()}.")]
+        if access.frameworks:
+            blocks.append(_Block("p", f"Frameworks analyzed: {', '.join(access.frameworks)}."))
+        for name, where in sorted(access.unsupported.items()):
+            blocks.append(_Block("p", f"{name} entry points were not analyzed{f' (seen in {where})' if where else ''}."))
+        if access.review_candidates:
+            if report.profile == "assess":
+                blocks.append(_Block("p", f"The model reviewed {access.reviewed} of {access.review_candidates} entry points the static checks left open."))
+            else:
+                blocks.append(_Block("p", f"The static checks left {access.review_candidates} entry points open. An assess scan reviews them with the model."))
+        if access.entries:
+            rows: list[tuple[str, ...]] = [("Entry point", "Status", "Location", "Auth check or note")]
+            for e in access.entries[:60]:
+                detail = e.note or (e.guards[0] if e.guards else "None found")
+                rows.append((e.label, _ACCESS_STATUS[e.status], f"{e.file}:{e.line}", detail))
+            blocks.append(_Block("table", rows=tuple(rows)))
+            if access.total > 60:
+                blocks.append(_Block("p", f"Showing 60 of {access.total} entry points. findings.json lists up to 500."))
+    partial = report.coverage.partial if report.coverage is not None else {}
+    if partial:
+        blocks += [_Block("h2", "Files read in part"), _Block("p", "These long files were only partly sent to the model.")]
+        rows = [("File", "Unread from line")] + [(p, str(n)) for p, n in sorted(partial.items())[:60]]
+        blocks.append(_Block("table", rows=tuple(rows)))
+    return blocks
 
 
 def _verification_blocks(report: FinalReport) -> list[_Block]:

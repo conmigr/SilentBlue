@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from silentblue.cost import dollars, rate_for
+from silentblue.cost import billable_tokens, call_cost
 from silentblue.errors import UsageError
 from silentblue.graph import CodeGraph
 from silentblue.model import ModelClient, ModelReply, failure_label
@@ -25,6 +25,10 @@ class StageContext:
         self.call_failures: list[str] = []
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cached_tokens = 0
+        self.spent_usd = 0.0
+        # False once a call could not be priced, or a resumed run predates per-call pricing.
+        self.spent_priced = True
         self.usage_known = True
         self.degraded = False
         self.budget_exhausted = False
@@ -38,6 +42,7 @@ class StageContext:
         self.on_progress: Callable[[dict], None] | None = None
         self.on_status: Callable[[str], None] | None = None
         self.on_usage: Callable[[ModelReply | None, str, str, str], None] | None = None
+        self.absorbed = False
         self.store = None
         self.output_dir = None
         self.cwd = None
@@ -122,12 +127,28 @@ class StageContext:
         if self.model_calls >= self.config.model.max_calls:
             return True
         cap = self.config.budgets.max_cost_usd
-        if cap is None or not self.usage_known:
+        if cap is None or not self.usage_known or not self.spent_priced:
             return False
-        rate = rate_for(self.config.model.provider, self.config.model.name)
-        if rate is None:
-            return False
-        return dollars(self.input_tokens, self.output_tokens, rate) >= cap
+        return self.spent_usd >= cap
+
+    def spent(self) -> float | None:
+        """USD summed call by call, or None when any call could not be priced."""
+
+        return self.spent_usd if self.spent_priced else None
+
+    def absorb(self, other: StageContext) -> None:
+        """Add another context's calls, such as a verify pass on a different model."""
+
+        self.absorbed = True
+        self.budget_exhausted = self.budget_exhausted or other.budget_exhausted
+        self.model_calls += other.model_calls
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.cached_tokens += other.cached_tokens
+        self.spent_usd += other.spent_usd
+        self.spent_priced = self.spent_priced and other.spent_priced
+        self.usage_known = self.usage_known and other.usage_known
+        self.degraded = self.degraded or other.degraded
 
     def stamp(self, state: RunState) -> RunState:
         return state.model_copy(
@@ -135,6 +156,8 @@ class StageContext:
                 "model_calls": self.model_calls,
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
+                "cached_tokens": self.cached_tokens,
+                "spent_usd": self.spent(),
                 "usage_known": self.usage_known,
                 "degraded": state.degraded or self.degraded,
             }
@@ -145,6 +168,12 @@ class StageContext:
         self.resumed_calls = self.model_calls
         self.input_tokens = max(self.input_tokens, state.input_tokens)
         self.output_tokens = max(self.output_tokens, state.output_tokens)
+        self.cached_tokens = max(self.cached_tokens, state.cached_tokens)
+        if state.spent_usd is None:
+            if state.model_calls > 0:
+                self.spent_priced = False
+        else:
+            self.spent_usd = max(self.spent_usd, state.spent_usd)
         self.usage_known = self.usage_known and state.usage_known
         self.degraded = self.degraded or state.degraded
 
@@ -155,20 +184,35 @@ class StageContext:
                 recorded: ModelReply | None = None
                 text = reply
             else:
-                from silentblue.cost import billable_tokens
-
+                provider = self.config.model.provider
                 billed = billable_tokens(
-                    provider=self.config.model.provider,
+                    provider=provider,
                     input_tokens=reply.input_tokens,
                     output_tokens=reply.output_tokens,
                     thinking_tokens=reply.thinking_tokens,
+                    thinking_separate=reply.thinking_separate,
                 )
                 if billed is None:
                     self.usage_known = False
                 else:
                     self.input_tokens += billed[0]
                     self.output_tokens += billed[1]
+                    self.cached_tokens += reply.cached_tokens or 0
                     self.answered_calls += 1
+                    priced = call_cost(
+                        provider,
+                        self.config.model.name,
+                        input_tokens=reply.input_tokens,
+                        output_tokens=reply.output_tokens,
+                        thinking_tokens=reply.thinking_tokens,
+                        cached_tokens=reply.cached_tokens,
+                        cache_write_tokens=reply.cache_write_tokens,
+                        thinking_separate=reply.thinking_separate,
+                    )
+                    if priced is None:
+                        self.spent_priced = False
+                    else:
+                        self.spent_usd += priced
                 if self._blocked():
                     self.budget_exhausted = True
                 recorded = reply
@@ -179,6 +223,8 @@ class StageContext:
     def _fail(self, reason: str) -> None:
         with self._lock:
             self.call_failures.append(reason)
+            failed = len(self.call_failures)
+        self.note_progress(failed_calls=failed, last_failure=reason)
         self._notify(None, reason)
 
     def _notify(self, reply: ModelReply | None, failure: str = "") -> None:

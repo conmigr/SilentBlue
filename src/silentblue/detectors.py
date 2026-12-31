@@ -246,8 +246,30 @@ def detect(repo: Path, scope: ScopeResult) -> tuple[list[Finding], list[DroppedF
         dropped.extend(file_dropped)
     narrowed = scope.model_copy(update={"files": canonical})
     findings.extend(offline_findings(root, narrowed))
+    findings = _with_access(root, scope, findings, dropped)
     findings.sort(key=lambda finding: (finding.file, finding.line, finding.rule_id))
     return findings, dropped
+
+
+def _with_access(
+    root: Path, scope: ScopeResult, findings: list[Finding], dropped: list[DroppedFinding]
+) -> list[Finding]:
+    """Add request-path checks. They replace the one-line IDOR guess on paths they examined."""
+
+    from silentblue.access import LEGACY_IDOR, access_findings, analyze
+
+    result = analyze(root, [item.path for item in scope.files])
+    if not result.checked and not result.gaps:
+        return findings
+    kept: list[Finding] = []
+    for finding in findings:
+        if finding.rule_id == LEGACY_IDOR and result.entry_for(finding.file, finding.line):
+            dropped.append(
+                DroppedFinding(rule_id=finding.rule_id, file=finding.file, line=finding.line, reason="duplicate")
+            )
+            continue
+        kept.append(finding)
+    return [*kept, *access_findings(result)]
 
 
 def deduplicate(

@@ -31,10 +31,13 @@ HELP_SHORT = """\
 /budget     Recommended ceilings; /budget apply this session
 /model      Draft or accept the threat model
 /report     The HTML, PDF, and JSON that were written
+/stop       Stop a running scan or verify; finished work is kept
 /quit       Leave
 
-Ask how budget, scan, or the model works — or /help budget, /help scan,
-/help model, /help verify, /help findings. A sentence works in place of a command.
+After a scan or verify, the Outcome block says what happened and the next
+step. /help results explains each line. Ask how budget, scan, or the model
+works — or /help budget, /help scan, /help model, /help verify,
+/help findings. A sentence works in place of a command.
 """
 
 
@@ -83,7 +86,9 @@ Commands
   /scan assess          Model review of open cases. Prints estimate; asks first
   /scan assess fresh    Assess from scratch. Asks first
   /scan assess osv      Assess, then OSV. Asks first
-  /scan resume          Continue assess from the last finished unit
+  /scan resume          Continue assess: read units not started yet, and retry
+                        units whose call failed or whose reply was unusable
+  /stop                 Stop the running scan after calls in flight; resume later
   /verify               Second-layer check of findings (uses model). Asks first
   /clean                Clear prior reports, cases, and checkpoints
   /deploy               Review deployment files. Asks first
@@ -98,6 +103,13 @@ How scan and rescan work
   existing report, prefer /verify or /scan assess osv — not another detect.
   Assess batches review units to the configured model until max_calls is hit.
   Verify spends the same call budget on findings already in the report.
+
+What assess adds
+  Each file the model reads can add findings marked "model, unchecked".
+  They are leads, not confirmed gaps, and they count toward the release gate
+  until /verify checks them. A larger budget reads more files, so it can
+  add thousands of these on a big repository. /help results explains the
+  Outcome block printed at the end.
 """
 
 HELP_BUDGET = """\
@@ -116,10 +128,47 @@ How budget works
   The default (often 40) is a safety ceiling, not a promise to cover every
   finding. Large reports need a higher ceiling or verify will stop early.
   SILENTBLUE_WORKERS is how many review units run in parallel.
-  Recommendations are sized from source files and finding count. Apply them
-  in-session with yes or /budget apply; /budget save persists for next run.
+  Before each assess, resume, or verify, Silent Blue measures that run: the
+  review list, long files, entry points, the miss pass, and the findings
+  verify will check. New model findings and retries are assumed, using what
+  earlier runs here showed. If the budget is too small you are asked to
+  approve new max_calls and workers. yes applies them; no keeps the current
+  budget. /budget save persists them for next run.
   Editing .env alone does not change an already-open session — apply here,
   or quit and start run again after save.
+
+Workers and provider limits
+  More workers means more calls at the same moment. Providers cap that.
+  Past the cap, calls time out or are rate limited; the live line shows
+  "failed N (last: timeout)". If that count climbs, /stop, then
+  /budget workers 8 (or lower), then /scan resume. Failed units are retried.
+"""
+
+HELP_RESULTS = """\
+Results
+
+The Outcome block, line by line
+  Model review   Files the model read out of the files on its list.
+                 "partial" means some were not read; the gate stays failed.
+    read             Units (a few files each) the model read and answered.
+    reply unusable   The model answered, but not in the JSON the review
+                     needs, even after one retry.
+    call failed      No answer. The cause is named: timeout, rate limited,
+                     server error, unreachable, credential.
+    not started      The call budget or /stop ended the run first.
+  Findings       Product gaps: open rows in product code.
+    detectors        Rule matches. Deterministic; the same code gives the
+                     same rows.
+    model, unchecked Leads from the model review. Not yet verified.
+                     /verify checks them against the code.
+    other open rows  Tests, docs, samples, hygiene. Kept on the record, not
+                     in the release gate.
+  Release gate   Passes when the model review is complete (assess only) and
+                 no product gap is open. A failed gate exits 1.
+  Why            The main reason the run stopped short, when it did.
+  Next step      The one command that moves this run forward.
+
+/status repeats the release gate and next step at any time.
 """
 
 HELP_VERIFY = """\
@@ -132,9 +181,8 @@ How verify works
   Verify does not re-walk the whole tree like detect. It takes findings
   already in the report, builds an evidence packet per cluster or finding,
   and asks the model to confirm, downgrade, or mark needs_verification.
-  It shares SILENTBLUE_MAX_CALLS with assess. On thousands of findings,
-  raise the budget first (/budget apply), then /verify, so calls go to
-  findings instead of another detect.
+  It shares SILENTBLUE_MAX_CALLS with assess. /verify counts the findings
+  left to check and offers a budget that covers them.
   While it runs, the terminal live line shows cluster/finding progress and
   model calls. Type /status for the same counters if the prompt is free.
   Prefer /verify after a solid detect when you want a skeptical second pass
@@ -199,6 +247,7 @@ _TOPICS = {
     "pipeline": HELP_PIPELINE,
     "budget": HELP_BUDGET,
     "verify": HELP_VERIFY,
+    "results": HELP_RESULTS,
 }
 
 

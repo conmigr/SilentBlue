@@ -183,6 +183,8 @@ def scan(
         lines.append(
             f"actual_cost_usd: {format_usd(result.actual_cost_usd, result.usage_known and result.rate_known)}"
         )
+    if result.outcome_cli:
+        lines.extend(["", *result.outcome_cli])
     _emit(lines, stream=stream)
     raise typer.Exit(code=result.exit_code)
 
@@ -228,6 +230,8 @@ def verify(
     lines.append(
         f"actual_cost_usd: {format_usd(result.actual_cost_usd, result.usage_known and result.rate_known)}"
     )
+    if result.outcome_cli:
+        lines.extend(["", *result.outcome_cli])
     _emit(lines, stream=stream)
     raise typer.Exit(code=result.exit_code)
 
@@ -259,6 +263,61 @@ def prompts(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=exc.exit_code) from exc
     typer.echo("error: use 'prompts list' or 'prompts show <name>'", err=True)
+    raise typer.Exit(code=2)
+
+
+@app.command()
+def models(
+    action: str = typer.Argument("list", help="list or show."),
+    name: str | None = typer.Argument(None, help="Model id when action is show."),
+) -> None:
+    """List catalog models with tier and list price, or show one model in full."""
+
+    from silentblue.model_catalog import load_catalog, override_path
+    from silentblue.model import PROVIDERS, price_lines
+
+    try:
+        catalog = load_catalog()
+        if action == "list":
+            defaults = {spec.default_model for spec in PROVIDERS.values()}
+            lines = []
+            for entry in sorted(catalog.values(), key=lambda item: (item.provider, item.model_id)):
+                tier = "default" if entry.model_id in defaults else "opt-in"
+                daybreak = "  daybreak-blue" if entry.daybreak == "blue" else ""
+                lines.append(
+                    f"{entry.provider:<9} {entry.model_id:<20} {tier:<7} "
+                    f"{entry.input:g} in / {entry.output:g} out USD per 1M{daybreak}"
+                )
+            lines.append("")
+            lines.append("Opt-in models run only when SILENTBLUE_MODEL names them.")
+            lines.append(f"Add or change models in {override_path()}.")
+            _emit(lines)
+            raise typer.Exit(code=0)
+        if action == "show" and name:
+            entry = catalog.get(name)
+            if entry is None:
+                typer.echo(f"error: unknown model {name}. Run 'silentblue models list'.", err=True)
+                raise typer.Exit(code=2)
+            lines = [f"Model: {entry.model_id}", f"Provider: {entry.provider}"]
+            lines.extend(price_lines(entry.provider, entry.model_id))
+            if entry.context:
+                lines.append(f"Context window: {entry.context:,} tokens")
+            if entry.max_output:
+                lines.append(f"Max output: {entry.max_output:,} tokens, thinking included")
+            if entry.efforts:
+                default = f" (default {entry.default_effort})" if entry.default_effort else ""
+                lines.append(f"Effort levels: {', '.join(entry.efforts)}{default}")
+            lines.append(f"Estimate assumes: {entry.typical_output:,} output tokens per call")
+            lines.append(f"Daybreak Blue: {'yes' if entry.daybreak == 'blue' else 'no'}")
+            if entry.source:
+                lines.append(f"Source: {entry.source}")
+            lines.append(f"Catalog: {entry.origin}")
+            _emit(lines)
+            raise typer.Exit(code=0)
+    except SilentBlueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+    typer.echo("error: use 'models list' or 'models show <id>'", err=True)
     raise typer.Exit(code=2)
 
 

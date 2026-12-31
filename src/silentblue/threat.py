@@ -194,6 +194,14 @@ class ThreatModel(BaseModel):
     entry_points: list[ThreatEntry] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     links: list[ThreatLink] = Field(default_factory=list)
+    # Access policy the owner confirms by accepting the model.
+    principals: list[str] = Field(default_factory=list)
+    private_data: list[str] = Field(default_factory=list)
+    public_routes: list[str] = Field(default_factory=list)
+
+    def access_lines(self) -> list[str]:
+        rows = (("Callers", self.principals), ("Private to a user or tenant", self.private_data), ("Intentionally public", self.public_routes))
+        return [f"{label}: {', '.join(values[:30])}" for label, values in rows if values]
 
     def cited_files(self) -> set[str]:
         files: set[str] = set()
@@ -338,7 +346,40 @@ def load_model(
 
 def canonical_bytes(model: ThreatModel) -> bytes:
     stored = model.model_copy(update={"status": "draft"})
-    return json.dumps(stored.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()
+    data = stored.model_dump(mode="json")
+    for key in ("principals", "private_data", "public_routes"):
+        if not data[key]:
+            del data[key]  # keeps earlier acceptances valid
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+
+
+def access_from_reply(model: ThreatModel, text: str) -> ThreatModel:
+    from silentblue.assess import _parse_json_object
+
+    try:
+        data = _parse_json_object(text)
+    except ValueError:
+        return model
+    update = {}
+    for key in ("principals", "private_data", "public_routes"):
+        values = data.get(key)
+        if isinstance(values, list):
+            clean = [v.strip()[:120] for v in values if isinstance(v, str) and v.strip()]
+            if clean:
+                update[key] = list(dict.fromkeys([*getattr(model, key), *clean]))[:30]
+    return model.model_copy(update=update) if update else model
+
+
+def with_access(model: ThreatModel, access) -> ThreatModel:
+    """Seed the access policy from the entry points a scan found."""
+
+    if access is None:
+        return model
+    return model.model_copy(update={
+        "principals": list(access.principals),
+        "private_data": list(access.private_data),
+        "public_routes": [e.label for e in access.entries if e.status == "public"][:30],
+    })
 
 
 def model_hash(model: ThreatModel) -> str:
@@ -470,6 +511,7 @@ def render_text(model: ThreatModel, status: str) -> str:
         lines.append(f"  Expected control: {asset.expected_control}")
     for boundary in model.boundaries:
         lines.append(f"Boundary: {boundary.name}")
+    lines.extend(model.access_lines())
     if model.assumptions:
         lines.append("Assumptions:")
         lines.extend(f"  - {item}" for item in model.assumptions)
@@ -495,6 +537,8 @@ def render_html(model: ThreatModel) -> str:
             "</article>"
         )
     body = "\n".join(assets) or "<p>No assets named.</p>"
+    if model.access_lines():
+        body += "<h2>Access policy</h2><ul>" + "".join(f"<li>{escape(x)}</li>" for x in model.access_lines()) + "</ul>"
     assumptions = "".join(f"<li>{escape(item)}</li>" for item in model.assumptions) or "<li>None yet.</li>"
     return (
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"

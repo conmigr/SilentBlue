@@ -245,9 +245,56 @@ class CoverageLedger(BaseModel):
     model_saturated: bool = False
     rows: list[CoverageRow] = Field(default_factory=list)
     unread: list[str] = Field(default_factory=list)
+    # Long files the model read only in part: path -> first unread line.
+    partial: dict[str, int] = Field(default_factory=dict)
     stop: str = ""
     refute: str = ""
     miss: str = ""
+
+
+class AccessEntry(BaseModel):
+    """One entry point and what the access-control checks concluded."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    framework: str
+    file: str
+    line: int = Field(ge=1)
+    status: Literal["protected", "public", "gap", "no_data", "not_reviewed"]
+    guards: list[str] = Field(default_factory=list)
+    note: str = ""
+
+
+class AccessCoverage(BaseModel):
+    """Access-control coverage across the entry points found in the repository."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total: int = 0
+    protected: int = 0
+    public: int = 0
+    gaps: int = 0
+    no_data: int = 0
+    not_reviewed: int = 0
+    review_candidates: int = 0
+    reviewed: int = 0
+    frameworks: list[str] = Field(default_factory=list)
+    unsupported: dict[str, str] = Field(default_factory=dict)
+    principals: list[str] = Field(default_factory=list)
+    private_data: list[str] = Field(default_factory=list)
+    entries: list[AccessEntry] = Field(default_factory=list)
+
+    def sentence(self) -> str:
+        noun = "entry point" if self.total == 1 else "entry points"
+        parts = [f"{self.protected:,} protected", f"{self.public:,} public", f"{self.gaps:,} with gaps"]
+        if self.no_data:
+            parts.append(f"{self.no_data:,} open with no data access seen")
+        parts.append(f"{self.not_reviewed:,} not reviewed")
+        text = f"{self.total:,} {noun}: {', '.join(parts)}"
+        if self.unsupported:
+            text += f". Not analyzed: {', '.join(sorted(self.unsupported))}"
+        return text
 
 
 class ContextPackage(BaseModel):
@@ -310,6 +357,9 @@ class RunState(BaseModel):
     model_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_tokens: int = 0
+    # Sum of per-call prices; None when a call was unpriced or the run predates it.
+    spent_usd: float | None = None
     usage_known: bool = True
     estimated_calls: int = 0
     estimated_input_tokens: int = 0
@@ -329,6 +379,9 @@ class RunState(BaseModel):
     refute_status: str = ""
     miss_status: str = ""
     cleared_keys: list[str] = Field(default_factory=list)
+    review_partial: dict[str, int] = Field(default_factory=dict)
+    # Entry key -> outcome of the access review: "ok", "gap", "public", or "unknown: ...".
+    access_reviews: dict[str, str] = Field(default_factory=dict)
     reach_applied: bool = False
     verify_status: str = ""
     verification_summary: VerificationSummary | None = None
@@ -404,6 +457,7 @@ class FinalReport(BaseModel):
     findings: list[Finding]
     dropped: list[DroppedFinding]
     coverage: CoverageLedger | None = None
+    access: AccessCoverage | None = None
     verification_summary: VerificationSummary | None = None
 
     @model_validator(mode="after")
@@ -535,6 +589,10 @@ class BudgetConfig(BaseModel):
     max_units: int = Field(default=20, ge=1, le=10_000)
     max_files_per_unit: int = Field(default=4, ge=1, le=30)
     max_excerpt_bytes: int = Field(default=8000, ge=200, le=100_000)
+    # Sections of max_excerpt_bytes read from one long file.
+    max_sections_per_file: int = Field(default=4, ge=1, le=50)
+    # Share of the call budget reserved for the access-control review. 0 turns it off.
+    access_review_share: float = Field(default=0.25, ge=0, le=1)
     workers: int = Field(default=4, ge=1, le=32)
     max_cost_usd: float | None = Field(default=None, ge=0)
 
@@ -568,6 +626,8 @@ class ScanResult(BaseModel):
     actual_cost_usd: float | None = None
     usage_known: bool = True
     rate_known: bool = True
+    outcome: list[str] = Field(default_factory=list)
+    outcome_cli: list[str] = Field(default_factory=list)
 
 
 class PanelVote(BaseModel):
@@ -699,6 +759,8 @@ class VerifyResult(BaseModel):
     actual_cost_usd: float | None = None
     usage_known: bool = True
     rate_known: bool = True
+    outcome: list[str] = Field(default_factory=list)
+    outcome_cli: list[str] = Field(default_factory=list)
 
 
 class BatchRepoResult(BaseModel):

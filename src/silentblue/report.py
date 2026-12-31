@@ -22,7 +22,7 @@ from silentblue.models import (
 )
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.scope import is_source_path
-from silentblue.rank import prioritize
+from silentblue.rank import distinct_case_ids, prioritize
 from silentblue.confirm import confirm_status, line_hash
 from silentblue.roles import path_role
 from silentblue.scanledger import ledger_from_state
@@ -68,6 +68,7 @@ def build_report(
             dropped = list(state.dropped)
     if any(not finding.case_id for finding in findings):
         findings = prioritize(findings)
+    findings = distinct_case_ids(findings)
     findings = [_redact_finding(finding) for finding in findings]
     scope_files = {item.path for item in state.scope.files} if state.scope is not None else None
     directory = state_dir or (Path.home() / ".silentblue" / "state")
@@ -108,6 +109,7 @@ def build_report(
         )
         if metrics.model_review == "incomplete":
             tail += " Model review incomplete."
+            tail += _unread_sentence(state)
             tail += " Partial assessment. Resume with /scan resume."
         else:
             tail += " Model review complete."
@@ -147,6 +149,23 @@ def build_report(
         skipped = [row for row in coverage.rows if row.model_state.startswith("skipped:")]
         if skipped:
             tail += f" Model skipped {len(skipped)}."
+    if coverage.partial:
+        shown = ", ".join(f"{p} from line {n}" for p, n in sorted(coverage.partial.items())[:8])
+        more = f" and {len(coverage.partial) - 8} more" if len(coverage.partial) > 8 else ""
+        tail += f" Long files read in part: {len(coverage.partial)}. Unread code: {shown}{more}."
+    access = None
+    if state.scope is not None and stages.get("d5") in {"completed", "cached", "degraded"}:
+        from silentblue.access import access_coverage, analyze
+
+        analysis = analyze(repo_root, scope_paths)
+        access = access_coverage(
+            analysis,
+            [f for f in findings if product_gap(f)],
+            state.access_reviews,
+            model_review=profile == "assess",
+        )
+        if access is not None:
+            tail += f" Access control: {access.sentence()}."
     if state.advisories == "queried" and state.advisory_note.startswith("Kept from the last OSV query"):
         tail += f" {state.advisory_note}"
     elif state.advisories == "queried":
@@ -177,6 +196,7 @@ def build_report(
         stages=stages,
         metrics=metrics,
         coverage=coverage if coverage.rows or coverage.unread else None,
+        access=access,
         verification_summary=state.verification_summary,
         findings=findings,
         dropped=dropped,
@@ -581,6 +601,33 @@ def _band_severity(score: float) -> str:
     return "info"
 
 
+def _unread_sentence(state: RunState) -> str:
+    """Why listed files were not read, in units of review."""
+
+    from collections import Counter
+
+    reviewed = set(state.reviewed_units)
+    causes: Counter = Counter()
+    for unit in state.units:
+        if unit.unit_id not in reviewed:
+            causes["not started"] += 1
+            continue
+        reason = next((state.review_skips[p] for p in unit.paths if p in state.review_skips), "")
+        if not reason:
+            continue
+        if reason == "unparsed":
+            causes["unusable reply"] += 1
+        elif reason.startswith("call failed"):
+            label = reason.split(":", 1)[1].strip() if ":" in reason else ""
+            causes[f"call failed ({label})" if label else "call failed"] += 1
+        else:
+            causes[reason] += 1
+    if not causes:
+        return ""
+    parts = ", ".join(f"{label} {count:,}" for label, count in causes.most_common())
+    return f" Unread review units by cause: {parts}."
+
+
 def _is_code_edit_guidance(origin: str, remediation: str) -> bool:
     if origin == "deployment":
         return True
@@ -666,6 +713,7 @@ def _metrics(state: RunState, findings: list[Finding]) -> Metrics:
         model_name=state.model_name,
         usage_known=state.usage_known,
         made_calls=made_calls,
+        spent_usd=state.spent_usd,
     )
     return Metrics(
         files=files,

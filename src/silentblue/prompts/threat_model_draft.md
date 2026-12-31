@@ -17,4 +17,6 @@ Files:
 Findings:
 {{gaps}}
 
-Return JSON {"assumptions": ["..."], "assets": [{"name", "files", "expected_control"}]}.
+Also describe access: principals are the kinds of callers, private_data names data that belongs to one user or tenant, and public_routes lists entry points that are intentionally open to anyone. Use empty lists when the evidence does not show them.
+
+Return JSON {"assumptions": ["..."], "assets": [{"name", "files", "expected_control"}], "principals": ["..."], "private_data": ["..."], "public_routes": ["..."]}.

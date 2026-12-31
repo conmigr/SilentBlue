@@ -5,13 +5,14 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 
-from silentblue.cost import actual_cost, format_usd
+from silentblue.cost import billable_tokens, call_cost, format_usd
+from silentblue.errors import UsageError
 from silentblue.model import ModelReply
 
 _WORKS = ("scan", "assess", "threat-model", "nlp")
 _NOTE = (
-    "USD prices input and output tokens. "
-    "Thinking tokens are reported separately and are not priced again."
+    "USD prices each call at catalog list rates. Out includes thinking, billed as output. "
+    "Cached input is billed at the cached rate."
 )
 
 
@@ -24,6 +25,8 @@ class _Call:
     output_tokens: int | None
     thinking_tokens: int | None
     failure: str = ""
+    cached_tokens: int | None = None
+    usd: float | None = None
 
 
 class SessionLedger:
@@ -38,14 +41,38 @@ class SessionLedger:
         """Record one completion. A reply without usage stays unknown."""
 
         if isinstance(reply, ModelReply):
+            billed = billable_tokens(
+                provider=provider,
+                input_tokens=reply.input_tokens,
+                output_tokens=reply.output_tokens,
+                thinking_tokens=reply.thinking_tokens,
+                thinking_separate=reply.thinking_separate,
+            )
+            usd = None
+            if billed is not None:
+                try:
+                    usd = call_cost(
+                        provider,
+                        model,
+                        input_tokens=reply.input_tokens,
+                        output_tokens=reply.output_tokens,
+                        thinking_tokens=reply.thinking_tokens,
+                        cached_tokens=reply.cached_tokens,
+                        cache_write_tokens=reply.cache_write_tokens,
+                        thinking_separate=reply.thinking_separate,
+                    )
+                except UsageError:
+                    usd = None
             item = _Call(
                 work,
                 provider or "unknown",
                 model or "unknown",
                 reply.input_tokens,
-                reply.output_tokens,
+                billed[1] if billed is not None else reply.output_tokens,
                 reply.thinking_tokens,
                 failure,
+                reply.cached_tokens,
+                usd,
             )
         else:
             item = _Call(work, provider or "unknown", model or "unknown", None, None, None, failure)
@@ -150,15 +177,7 @@ def _cost_notes(calls: list[_Call]) -> list[str]:
         if call.thinking_tokens is None:
             thinking_missing = True
         label = f"{call.provider} {call.model}"
-        _spent, known = actual_cost(
-            call.input_tokens,
-            call.output_tokens,
-            provider=call.provider,
-            model_name=call.model,
-            usage_known=True,
-            made_calls=True,
-        )
-        if not known and label not in unpriced:
+        if call.usd is None and label not in unpriced:
             unpriced.append(label)
     for label in unpriced:
         notes.append(
@@ -176,11 +195,12 @@ def _counted(count: int) -> str:
 
 
 def _unique(reasons: list[str]) -> str:
-    ordered: list[str] = []
+    counts: dict[str, int] = {}
     for reason in reasons:
-        if reason not in ordered:
-            ordered.append(reason)
-    return ", ".join(ordered)
+        counts[reason] = counts.get(reason, 0) + 1
+    if len(counts) == 1:
+        return reasons[0]
+    return ", ".join(f"{reason} {count}" for reason, count in counts.items())
 
 
 def _model_keys(calls: list[_Call]) -> list[tuple[str, str]]:
@@ -224,19 +244,9 @@ def _price(calls: list[_Call]) -> tuple[str, bool]:
         return "0.0000", True
     total = 0.0
     for call in calls:
-        if call.input_tokens is None or call.output_tokens is None:
+        if call.usd is None:
             return "unknown", False
-        spent, rate_known = actual_cost(
-            call.input_tokens,
-            call.output_tokens,
-            provider=call.provider,
-            model_name=call.model,
-            usage_known=True,
-            made_calls=True,
-        )
-        if spent is None or not rate_known:
-            return "unknown", False
-        total += spent
+        total += call.usd
     return format_usd(total, True), True
 
 

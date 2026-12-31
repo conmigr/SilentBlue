@@ -1,9 +1,11 @@
 """List-price cost for an assess run.
 
-Rates are short-context public list prices, in USD per one million tokens.
-They are not an invoice. A provider can bill cached tokens, long context, or
-regional traffic at a different rate. Set both price variables to replace the
-table for the model you are calling.
+Rates come from the model catalog, in USD per one million tokens, at standard
+(not batch, fast, or regional) list prices. Each call is priced when it returns:
+cached input at the cached rate, cache writes at the write rate, thinking at the
+output rate, and OpenAI requests above the long-context threshold at the long
+rates. Set both price variables to replace the catalog input and output rates
+for the model you are calling; cached tokens are then billed at that input rate.
 
 The pre-run allowance follows the assess shape: one call per review-list unit,
 then D6 miss/refute follow-ups, plus a small retry contingency. Prefer the
@@ -16,23 +18,33 @@ import math
 import os
 from dataclasses import dataclass
 
+from silentblue.model_catalog import catalog_date, lookup
 from silentblue.errors import UsageError
 
-PRICE_DATE = "2026-11-18"
+PRICE_DATE = catalog_date()
 _ASSUMED_OUTPUT_TOKENS = 600
 _CHARS_PER_TOKEN = 4
 # Threat card, detector rows, symbol graph, and system text sit above the excerpt.
 _REVIEW_PROMPT_TOKENS = 900
 _FINDING_DENSITY = 4  # one expected refute candidate per N review files
 _RETRY_EVERY = 10  # one parse-retry contingency per this many read units
+# A typical review call for per-call comparisons between models.
+TYPICAL_CALL_INPUT_TOKENS = 3000
 
-# (provider, model) -> (input USD per 1M, output USD per 1M)
-_RATES: dict[tuple[str, str], tuple[float, float]] = {
-    ("openai", "gpt-6.1-terra"): (1.0, 5.0),
-    ("anthropic", "claude-sonnet-5-5"): (2.0, 10.0),
-    ("grok", "grok-4.7"): (2.0, 6.0),
-    ("gemini", "gemini-4-hydrogen"): (1.5, 7.5),
-}
+
+@dataclass(frozen=True)
+class Rates:
+    """USD per one million tokens for one model. None falls back to ``input``."""
+
+    input: float
+    output: float
+    cached_input: float | None = None
+    cache_write: float | None = None
+    long_threshold: int | None = None
+    long_input: float | None = None
+    long_output: float | None = None
+    long_cached_input: float | None = None
+    override: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,6 +65,9 @@ class SpendEstimate:
     files_covered: int = 0
     follow_up_calls: int = 0
     verify_calls: int = 0
+    output_per_call: int = _ASSUMED_OUTPUT_TOKENS
+    access_calls: int = 0
+    section_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -76,6 +91,8 @@ def recommend_budget(
     max_files_per_unit: int = 4,
     current_workers: int = 4,
     current_max_calls: int = 40,
+    access_candidates: int = 0,
+    section_calls: int = 0,
 ) -> BudgetAdvice:
     """Recommend workers and call ceilings from inventory and finding volume.
 
@@ -96,7 +113,9 @@ def recommend_budget(
     verify_calls = min(10_000, max(0, density // 16 + density // 5))
     if density and verify_calls < 40:
         verify_calls = min(40, density)
-    assess_calls = min(10_000, units + retries + miss + max(verify_calls, density // 4))
+    # The access review takes up to a quarter of the budget; plan for that share.
+    access = min(max(0, access_candidates), max(10, (units + retries + miss) // 3))
+    assess_calls = min(10_000, units + retries + miss + max(verify_calls, density // 4) + access + max(0, section_calls))
     workers = _recommend_workers(files)
     needed = max(assess_calls, verify_calls)
     under = current_max_calls < needed or (files >= 80 and current_workers < workers)
@@ -111,10 +130,20 @@ def recommend_budget(
             f"(and optionally SILENTBLUE_WORKERS={workers}) in ~/.silentblue/.env, "
             "then quit and restart run."
         )
+    if access or section_calls:
+        notes.append(
+            f"Includes {access} access-control review calls and {section_calls} calls for later sections of long files."
+        )
     if finding_count >= 200:
         notes.append(
             "For large finding sets, run detect first, then /verify (or scan --verify) "
             "so the call budget is spent on findings instead of re-reading the tree."
+        )
+    if files >= 1000:
+        notes.append(
+            f"A full assess reads all {files:,} listed files and can add thousands of unchecked "
+            "model findings. Accept a threat model first (/model draft, /model accept) so assess "
+            "reads only changed and cited files, or use /verify on the existing report."
         )
     if not notes and needed:
         notes.append(
@@ -151,10 +180,8 @@ def format_budget_advice(advice: BudgetAdvice) -> list[str]:
 
 
 def _recommend_workers(review_files: int) -> int:
-    if review_files >= 1000:
-        return 24
-    if review_files >= 500:
-        return 16
+    """Parallel calls. Most provider accounts time out or rate limit above about a dozen."""
+
     if review_files >= 200:
         return 12
     if review_files >= 80:
@@ -165,6 +192,108 @@ def _recommend_workers(review_files: int) -> int:
 def rate_for(provider: str, model: str) -> tuple[float, float] | None:
     """Return USD per million input and output tokens, or None when unpublished."""
 
+    rates = rates_for(provider, model)
+    if rates is None:
+        return None
+    return rates.input, rates.output
+
+
+def rates_for(provider: str, model: str) -> Rates | None:
+    """Full rates for a model: the price override, else the catalog, else None."""
+
+    override = _override_rates()
+    if override is not None:
+        return override
+    entry = lookup(provider, model)
+    if entry is None:
+        return None
+    return Rates(
+        input=entry.input,
+        output=entry.output,
+        cached_input=entry.cached_input,
+        cache_write=entry.cache_write,
+        long_threshold=entry.long_threshold,
+        long_input=entry.long_input,
+        long_output=entry.long_output,
+        long_cached_input=entry.long_cached_input,
+    )
+
+
+def typical_output_tokens(provider: str, model: str) -> int:
+    """Output tokens per call, thinking included, assumed before usage is known."""
+
+    entry = lookup(provider, model)
+    return entry.typical_output if entry is not None else _ASSUMED_OUTPUT_TOKENS
+
+
+def price_call(
+    rates: Rates,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    cached_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> float:
+    """Price one request. ``input_tokens`` includes cached and cache-write tokens.
+
+    ``output_tokens`` must already include thinking. Above ``long_threshold`` the
+    long rates apply to every token in the request.
+    """
+
+    cached = max(0, min(cached_tokens, input_tokens))
+    written = max(0, min(cache_write_tokens, input_tokens - cached))
+    fresh = input_tokens - cached - written
+    long = rates.long_threshold is not None and input_tokens > rates.long_threshold
+    if long:
+        in_rate = rates.long_input if rates.long_input is not None else rates.input
+        out_rate = rates.long_output if rates.long_output is not None else rates.output
+        cached_rate = rates.long_cached_input
+    else:
+        in_rate = rates.input
+        out_rate = rates.output
+        cached_rate = rates.cached_input
+    if cached_rate is None:
+        cached_rate = in_rate
+    write_rate = rates.cache_write if rates.cache_write is not None else in_rate
+    total = fresh * in_rate + cached * cached_rate + written * write_rate + output_tokens * out_rate
+    return total / 1_000_000
+
+
+def call_cost(
+    provider: str,
+    model: str,
+    *,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    thinking_tokens: int | None = None,
+    cached_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+    thinking_separate: bool | None = None,
+) -> float | None:
+    """USD for one reply, or None when usage or the model price is unknown."""
+
+    billed = billable_tokens(
+        provider=provider,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking_tokens,
+        thinking_separate=thinking_separate,
+    )
+    if billed is None:
+        return None
+    rates = rates_for(provider, model)
+    if rates is None:
+        return None
+    return price_call(
+        rates,
+        input_tokens=billed[0],
+        output_tokens=billed[1],
+        cached_tokens=cached_tokens or 0,
+        cache_write_tokens=cache_write_tokens or 0,
+    )
+
+
+def _override_rates() -> Rates | None:
     override_in = os.environ.get("SILENTBLUE_PRICE_INPUT_PER_MILLION", "").strip()
     override_out = os.environ.get("SILENTBLUE_PRICE_OUTPUT_PER_MILLION", "").strip()
     if override_in or override_out:
@@ -179,8 +308,8 @@ def rate_for(provider: str, model: str) -> tuple[float, float] | None:
             raise UsageError("price overrides must be numbers") from exc
         if parsed[0] < 0 or parsed[1] < 0:
             raise UsageError("price overrides must be zero or positive")
-        return parsed
-    return _RATES.get((provider, model))
+        return Rates(input=parsed[0], output=parsed[1], override=True)
+    return None
 
 
 def dollars(input_tokens: int, output_tokens: int, rate: tuple[float, float]) -> float:
@@ -210,6 +339,8 @@ def estimate_spend(
     review_files: int | None = None,
     expected_findings: int | None = None,
     verify: str = "off",
+    access_calls: int = 0,
+    section_calls: int = 0,
 ) -> SpendEstimate:
     """Bound an assess run by the call budget. Detect stays at zero.
 
@@ -222,6 +353,7 @@ def estimate_spend(
 
     del max_units  # kept in the signature for callers; D3 does not apply a unit cap
     files = source_files if review_files is None else max(0, review_files)
+    per_call_out = typical_output_tokens(provider, model_name)
     if profile != "assess":
         if verify != "on" or files <= 0:
             return SpendEstimate(
@@ -248,7 +380,7 @@ def estimate_spend(
         v_calls = min(max_calls, max(1, est_findings)) if est_findings else 0
         one_packet = (max_excerpt_bytes // _CHARS_PER_TOKEN) + _REVIEW_PROMPT_TOKENS
         in_tok = one_packet * v_calls
-        out_tok = _ASSUMED_OUTPUT_TOKENS * v_calls
+        out_tok = per_call_out * v_calls
         rate = rate_for(provider, model_name)
         cost = dollars(in_tok, out_tok, rate) if rate is not None else None
         return SpendEstimate(
@@ -266,6 +398,7 @@ def estimate_spend(
             files_covered=0,
             follow_up_calls=0,
             verify_calls=v_calls,
+            output_per_call=per_call_out,
         )
     if files <= 0:
         return SpendEstimate(
@@ -286,8 +419,11 @@ def estimate_spend(
         )
     per_unit = max(1, max_files_per_unit)
     chunks = math.ceil(files / per_unit)
-    read_calls = min(max_calls, chunks)
-    remaining = max(0, max_calls - read_calls)
+    access_calls = min(max_calls, max(0, access_calls))
+    read_calls = min(max_calls - access_calls, chunks)
+    remaining = max(0, max_calls - access_calls - read_calls)
+    section_calls = min(remaining, max(0, section_calls))
+    remaining -= section_calls
     retries = min(remaining, read_calls // _RETRY_EVERY)
     remaining -= retries
     miss = min(remaining, chunks)
@@ -302,13 +438,13 @@ def estimate_spend(
     second = min(remaining, max(0, miss // _FINDING_DENSITY))
     verify_calls = refute if verify in {"auto", "on"} else 0
     follow_up = retries + miss + refute + second
-    calls = read_calls + follow_up
+    calls = read_calls + follow_up + access_calls + section_calls
     files_covered = min(files, read_calls * per_unit)
     files_in_unit = min(per_unit, files)
     unit_tokens = (max_excerpt_bytes * files_in_unit) // _CHARS_PER_TOKEN
     one_file = (max_excerpt_bytes // _CHARS_PER_TOKEN) + _REVIEW_PROMPT_TOKENS
-    input_tokens = (unit_tokens + _REVIEW_PROMPT_TOKENS) * read_calls + one_file * follow_up
-    output_tokens = _ASSUMED_OUTPUT_TOKENS * calls
+    input_tokens = (unit_tokens + _REVIEW_PROMPT_TOKENS) * read_calls + one_file * (follow_up + access_calls + section_calls)
+    output_tokens = per_call_out * calls
     rate = rate_for(provider, model_name)
     cost = dollars(input_tokens, output_tokens, rate) if rate is not None else None
     return SpendEstimate(
@@ -326,6 +462,9 @@ def estimate_spend(
         files_covered=files_covered,
         follow_up_calls=follow_up,
         verify_calls=verify_calls,
+        output_per_call=per_call_out,
+        access_calls=access_calls,
+        section_calls=section_calls,
     )
 
 
@@ -337,13 +476,21 @@ def actual_cost(
     model_name: str,
     usage_known: bool,
     made_calls: bool,
+    spent_usd: float | None = None,
 ) -> tuple[float | None, bool]:
-    """Price reported usage. A detect run is zero. Missing usage stays unknown."""
+    """Price reported usage. A detect run is zero. Missing usage stays unknown.
+
+    ``spent_usd`` is the sum of per-call prices and wins when present. Without
+    it (checkpoints written before per-call pricing) the totals are priced at
+    the model's plain input and output rates.
+    """
 
     if not made_calls:
         return 0.0, True
     if not usage_known:
         return None, True
+    if spent_usd is not None:
+        return spent_usd, True
     rate = rate_for(provider, model_name)
     if rate is None:
         return None, False
@@ -356,17 +503,21 @@ def billable_tokens(
     input_tokens: int | None,
     output_tokens: int | None,
     thinking_tokens: int | None,
+    thinking_separate: bool | None = None,
 ) -> tuple[int, int] | None:
     """Map provider usage into billable input/output counts.
 
-    Gemini ``thoughts_token_count`` is billed separately and added to input.
-    OpenAI/Grok reasoning tokens are already inside ``completion_tokens``.
+    Thinking is billed at the output rate. OpenAI, Grok, and Anthropic already
+    count it inside the output figure. Gemini's OpenAI-compatible endpoint
+    leaves it out of ``completion_tokens``, so it is added to output.
+    ``thinking_separate`` is what the reply itself showed; None means the reply
+    did not say, and the provider decides.
     """
 
     if input_tokens is None or output_tokens is None:
         return None
-    incoming = input_tokens
+    separate = provider == "gemini" if thinking_separate is None else thinking_separate
     outgoing = output_tokens
-    if thinking_tokens and provider == "gemini":
-        incoming += thinking_tokens
-    return incoming, outgoing
+    if thinking_tokens and separate:
+        outgoing += thinking_tokens
+    return input_tokens, outgoing
