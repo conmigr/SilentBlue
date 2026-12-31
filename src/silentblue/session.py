@@ -40,7 +40,7 @@ from silentblue.runner import (
     _model_client,
     _prepare_model,
     clean_repo,
-    estimate_repo,
+    plan_budget,
     resolve_state_dir,
     run_scan,
 )
@@ -102,6 +102,10 @@ class Session:
         self.findings_path: Path | None = None
         self.resolved_state: Path | None = None
         self._recommended_budget = None
+        self._offer: tuple[str, int, int] | None = None
+        self._offer_unasked = False
+        self._declined: set[tuple[int, int]] = set()
+        self._workers_pinned = False
         self._stop = threading.Event()
         self._live_open = False
         self._thread: threading.Thread | None = None
@@ -117,8 +121,11 @@ class Session:
             "model_calls": 0,
             "detail": "",
             "inflight": 0,
+            "failed_calls": 0,
+            "last_failure": "",
             "started_monotonic": 0.0,
         }
+        self._last_outcome: list[str] = []
         self._heartbeat: threading.Event | None = None
         raw = self.writer
 
@@ -155,6 +162,9 @@ class Session:
                 return 0
             if line is None:
                 return 0
+            if self.pending == "budget-offer" and self._offer_unasked and line.strip().startswith("/"):
+                # The offer opened while the prompt was idle; a command moves on.
+                self.pending, self._offer, self._offer_unasked = None, None, False
             if self.pending:
                 self._answer(line.strip().lower())
                 continue
@@ -246,6 +256,9 @@ class Session:
         if command == "/cost":
             self._cost()
             return
+        if command == "/stop":
+            self._stop_run()
+            return
         if command == "/budget" or command.startswith("/budget "):
             self._budget(command)
             return
@@ -330,14 +343,10 @@ class Session:
             self._begin("detect", osv=False, fresh=True)
             return
         if command == "/scan assess":
-            self.pending = "scan-assess"
-            self._print_estimate("assess")
-            self._ask("Continue? yes/no")
+            self._confirm_run("scan-assess", "assess")
             return
         if command == "/scan assess fresh":
-            self.pending = "scan-assess-fresh"
-            self._print_estimate("assess")
-            self._ask("Continue? yes/no")
+            self._confirm_run("scan-assess-fresh", "assess", fresh=True)
             return
         if command == "/scan osv":
             self._ask_osv("scan-osv", assess=False)
@@ -352,14 +361,10 @@ class Session:
             self._ask_osv("scan-assess-osv-fresh", assess=True)
             return
         if command == "/scan resume":
-            self.pending = "scan-resume"
-            self._print_estimate("assess")
-            self._ask("Continue? yes/no")
+            self._confirm_run("scan-resume", "resume")
             return
         if command == "/verify":
-            self.pending = "verify"
-            self._print_verify_estimate()
-            self._ask("Continue? yes/no")
+            self._confirm_run("verify", "verify")
             return
         if command == "/deploy":
             self.pending = "deploy"
@@ -373,7 +378,29 @@ class Session:
     def _answer(self, line: str) -> None:
         pending = self.pending
         self.pending = None
+        if pending == "budget-offer" and self._offer is not None:
+            following, calls, workers = self._offer
+            unasked, self._offer_unasked = self._offer_unasked, False
+            if line in {"yes", "y"}:
+                self._set_budget(calls, workers)
+            elif line in {"no", "n"}:
+                self._declined.add((calls, workers))
+                self.writer("Keeping the current budget.")
+                if unasked:
+                    self._offer = None
+                    return
+            else:
+                self._offer = None
+                self.writer("Cancelled.")
+                return
+            self._offer = None
+            self.pending = following
+            self._ask("Continue? yes/no")
+            return
         if line not in {"yes", "y"}:
+            if pending == "budget-apply" and self._recommended_budget is not None:
+                advice = self._recommended_budget
+                self._declined.add((max(advice.assess_calls, advice.verify_calls), advice.workers))
             self.writer("Cancelled.")
             return
         if pending == "scan-assess":
@@ -471,6 +498,18 @@ class Session:
         self.findings_path = None
         self.writer(text)
 
+    def _stop_run(self) -> None:
+        if not self._busy():
+            self.writer("Nothing is running.")
+            return
+        self._stop.set()
+        kind = "verify" if self._snapshot().get("profile") == "verify" else "scan"
+        again = "/verify" if kind == "verify" else "/scan resume"
+        self.writer(
+            f"Stopping the {kind} after the calls already in flight. "
+            f"Finished work is kept; {again} continues from here."
+        )
+
     def _quit(self) -> int:
         if self._busy():
             self._stop.set()
@@ -504,6 +543,8 @@ class Session:
                 model_calls=0,
                 detail="",
                 inflight=0,
+                failed_calls=0,
+                last_failure="",
                 started_monotonic=time.monotonic(),
             )
         if self.human:
@@ -569,12 +610,23 @@ class Session:
             self.findings_path = Path(result.findings_path)
             self.writer(f"report  {result.findings_path}")
             self._load_report()
+        self._show_outcome(result.outcome)
         if budget_advice and profile == "detect" and not resume:
             self._print_budget_advice(offer_apply=True)
         if result.exit_code:
             self.writer(f"exit: {result.exit_code}")
+        if profile == "assess" and result.findings_path and not self._stop.is_set():
+            self._offer_after_run("resume")
         if self.human:
             self._finish(done(self._scan_summary()))
+
+    def _show_outcome(self, lines: list[str]) -> None:
+        if not lines:
+            return
+        self._last_outcome = list(lines)
+        self.writer("")
+        for line in lines:
+            self.writer(line)
 
     def _start_heartbeat(self, label: str) -> None:
         """Refresh the live line every few seconds so a long model wait is visible."""
@@ -886,17 +938,25 @@ class Session:
                     f"source files  {snap['files_queued']} queued of {snap['source_files']}"
                 )
             self.writer(f"model calls  {snap['model_calls']}")
+            failed = int(snap.get("failed_calls") or 0)
+            if failed:
+                last = str(snap.get("last_failure") or "")
+                self.writer(f"failed calls  {failed}" + (f"  (last: {last})" if last else ""))
+                self.writer("  Failed units are retried by /scan resume. /stop ends the run early.")
         self.writer(f"repo  {root}")
-        self.writer(f"findings  {gaps}")
+        self.writer(f"findings  {self._findings_breakdown()}")
         advisories = "off" if self.report is None else self.report.advisories
+        gate, next_step = self._gate_and_next(status)
         if self.human:
             rows = [
                 ("Repo", str(root)),
-                ("Findings", str(gaps)),
+                ("Findings", self._findings_breakdown()),
                 ("Advisories", advisories),
                 ("Threat model", status),
-                ("Next", _next_step(status)),
             ]
+            if gate:
+                rows.append(("Release gate", gate))
+            rows.append(("Next", next_step))
             for line in card("Status", rows, self._route_lines()):
                 self.writer(line)
             self.writer("")
@@ -904,9 +964,60 @@ class Session:
             return
         self.writer(f"advisories  {advisories}")
         self.writer(f"threat model  {status}")
-        self.writer(f"next  {_next_step(status)}")
+        if gate:
+            self.writer(f"release gate  {gate}")
+        self.writer(f"next  {next_step}")
         for line in self._route_lines():
             self.writer(line)
+
+    def _findings_breakdown(self) -> str:
+        if self.report is None:
+            return "0"
+        from silentblue.reach import product_gap
+
+        total = len(self.report.findings)
+        gaps = [f for f in self.report.findings if product_gap(f)]
+        if not total:
+            return "0"
+        unchecked = sum(1 for f in gaps if f.origin == "assessment" and f.verification is None)
+        parts = [f"{len(gaps):,} {'product gap' if len(gaps) == 1 else 'product gaps'}"]
+        if unchecked:
+            parts.append(f"{unchecked:,} of them unchecked model leads")
+        return f"{total:,} ({', '.join(parts)})"
+
+    def _gate_and_next(self, status: str) -> tuple[str, str]:
+        """The last run's release gate and next step, or one derived from the loaded report."""
+
+        if self._last_outcome:
+            gate = next_line = ""
+            for line in self._last_outcome:
+                stripped = line.strip()
+                if stripped.startswith("Release gate"):
+                    gate = stripped[len("Release gate") :].strip()
+                elif stripped.startswith("Next step"):
+                    next_line = stripped[len("Next step") :].strip()
+            if next_line:
+                return gate, next_line
+        if self.report is None:
+            return "", _next_step(status)
+        from silentblue.reach import product_gap
+
+        metrics = self.report.metrics
+        gaps = [f for f in self.report.findings if product_gap(f)]
+        if metrics.model_review == "incomplete":
+            return (
+                "failed: model review incomplete",
+                f"/scan resume continues the model review "
+                f"({metrics.model_paths_read:,} of {metrics.model_paths:,} files read).",
+            )
+        unchecked = sum(1 for f in gaps if f.origin == "assessment" and f.verification is None)
+        noun = "product gap" if len(gaps) == 1 else "product gaps"
+        gate = f"failed: {len(gaps):,} {noun} open" if gaps else "passed"
+        if unchecked:
+            return gate, f"/verify checks the {unchecked:,} unchecked model findings against the code."
+        if gaps:
+            return gate, "/findings lists them; /report opens the full report."
+        return gate, _next_step(status)
 
     def _route_lines(self) -> list[str]:
         try:
@@ -1010,12 +1121,76 @@ class Session:
             return
         self.writer(tpl.source.read_text(encoding="utf-8"))
 
-    def _print_verify_estimate(self) -> None:
+    def _plan(self, kind: str, fresh: bool = False):
+        from dataclasses import replace
+
+        plan = plan_budget(repo=self.repo, kind=kind, state_dir=self.resolved_state, output_dir=self.output_dir,
+                           cwd=Path.cwd(), fresh=fresh, report=self.report)
+        if self._workers_pinned:
+            pin = lambda p: replace(p, workers=p.current_workers)  # noqa: E731
+            return tuple(pin(p) for p in plan) if isinstance(plan, tuple) else pin(plan)
+        return plan
+
+    def _confirm_run(self, following: str, kind: str, *, fresh: bool = False, preview: str = "") -> None:
+        """Measure this command's work, offer a fitting budget, then ask to start."""
+
+        if self.human:
+            self.writer(working("Measuring the budget this run needs"))
+        plan = None
         try:
-            _code, text = estimate_repo(repo=self.repo, profile="detect", verify=True)
-            self.writer(text)
+            plan = self._plan(kind, fresh)
         except SilentBlueError as exc:
             self._error(exc)
+        except Exception as exc:  # the run itself reports what is wrong
+            self.writer(f"Could not measure the budget: {exc}")
+        if plan is not None:
+            for line in plan.lines():
+                self.writer(line)
+            if plan.review_note:
+                self.writer(f"  Review list: {plan.review_note}")
+        if preview:
+            self.writer(preview)
+        if plan is not None and plan.changes:
+            offer = (plan.offered_calls, plan.workers)
+            if offer not in self._declined and (plan.recommended, plan.workers) not in self._declined:
+                self._offer = (following, *offer)
+                self.pending = "budget-offer"
+                self._ask(f"Use max_calls={offer[0]} and workers={offer[1]} for this session? yes/no "
+                          "(no keeps the current budget)")
+                return
+        self.pending = following
+        self._ask("Continue? yes/no")
+
+    def _offer_after_run(self, kind: str) -> None:
+        """When a run ran out of calls, size what is left and offer it."""
+
+        report = self.report
+        if report is None:
+            return
+        cov, summary = report.coverage, report.verification_summary
+        stopped = kind == "resume" and cov is not None and (
+            cov.stop == "budget" or bool(cov.unread) or "stopped" in {cov.refute, cov.miss})
+        if not stopped and not (summary is not None and summary.status == "partial"):
+            return
+        try:
+            plan = self._plan(kind)
+        except Exception:
+            return
+        if not plan.short:
+            return
+        self._recommended_budget = None
+        following, command = ("scan-resume", "/scan resume") if kind == "resume" else ("verify", "/verify")
+        self.writer("")
+        self.writer("The call budget ran out. This is what finishing needs:")
+        for line in plan.lines():
+            self.writer(line)
+        if self.pending is None:
+            self._offer = (following, plan.offered_calls, plan.workers)
+            self._offer_unasked = True
+            self.pending = "budget-offer"
+            self._ask(f"Use max_calls={plan.offered_calls} and workers={plan.workers} for this session? yes/no")
+        else:
+            self.writer(f"Type {command} to approve this budget and continue.")
 
     def _print_start_guide(self, *, reused_report: bool) -> None:
         count = len(self.report.findings) if self.report is not None else 0
@@ -1023,43 +1198,30 @@ class Session:
         self.writer(session_start_guide(reused_report=reused_report, finding_count=count))
 
     def _print_budget_advice(self, *, offer_apply: bool = False) -> None:
-        from silentblue.cost import format_budget_advice, recommend_budget
-        from silentblue.runner import _apply_budget_env
+        from silentblue.budget import _usd, advice_for
+        from silentblue.cost import format_budget_advice
 
         try:
-            root = self.repo.expanduser().resolve()
-            config = _apply_budget_env(load_config(None, Path.cwd(), root, "detect"))
-            finding_count = len(self.report.findings) if self.report is not None else 0
-            source_files = 0
-            review_files = 0
-            if self.report is not None and self.report.metrics is not None:
-                source_files = int(getattr(self.report.metrics, "source_files", 0) or 0)
-                review_files = int(getattr(self.report.metrics, "model_paths", 0) or 0) or source_files
-            if source_files <= 0:
-                from silentblue.scope import collect_scope, is_source_path
-
-                scope = collect_scope(root, config.scope, extra_exclude_dirs={config.output.dirname})
-                source_files = sum(1 for item in scope.files if is_source_path(item.path, item.language))
-                review_files = source_files
-            advice = recommend_budget(
-                source_files=source_files,
-                review_files=review_files or source_files,
-                finding_count=finding_count,
-                max_files_per_unit=config.budgets.max_files_per_unit,
-                current_workers=config.budgets.workers,
-                current_max_calls=config.model.max_calls,
-            )
+            assess, verify = self._plan("both")
+            advice = advice_for(assess, verify)
             self._recommended_budget = advice
             for line in format_budget_advice(advice):
                 self.writer(line)
+            self.writer(
+                f"budget_cost: assess about {_usd(assess.estimate(assess.offered_calls))}, "
+                f"verify about {_usd(verify.estimate(verify.offered_calls))}"
+            )
             if offer_apply and advice.under_provisioned and self.human and self.pending is None:
                 self.pending = "budget-apply"
+                calls = max(advice.assess_calls, advice.verify_calls, advice.current_max_calls)
                 self._ask(
-                    "Apply recommended max_calls/workers for this session now? yes/no "
+                    f"Apply max_calls={calls} and workers={advice.workers} for this session now? yes/no "
                     "(does not rewrite .env; use /budget save after yes to persist)"
                 )
         except SilentBlueError as exc:
             self._error(exc)
+        except Exception as exc:
+            self.writer(f"Could not measure the budget: {exc}")
 
     def _open_existing_report(self) -> bool:
         """Load findings.json when present so opening run skips a full detect rescan."""
@@ -1091,11 +1253,12 @@ class Session:
     def _budget(self, command: str) -> None:
         parts = command.split()
         if len(parts) == 1:
+            self._declined.clear()
             self._print_budget_advice(offer_apply=True)
             return
         action = parts[1].lower()
         if action == "apply":
-            self._budget_apply()
+            self._budget_apply(remeasure=True)
             return
         if action == "save":
             self._budget_save()
@@ -1122,24 +1285,28 @@ class Session:
                 self.writer("workers must be between 1 and 32.")
                 return
             os.environ["SILENTBLUE_WORKERS"] = str(value)
+            self._workers_pinned = True
             self.writer(f"SILENTBLUE_WORKERS={value} for this session. /budget save to persist.")
             return
         self.writer("Usage: /budget | /budget apply | /budget save | /budget max_calls N | /budget workers N")
 
-    def _budget_apply(self) -> None:
+    def _budget_apply(self, *, remeasure: bool = False) -> None:
         advice = self._recommended_budget
-        if advice is None:
+        if advice is None or remeasure:
             self._print_budget_advice()
             advice = self._recommended_budget
         if advice is None:
             self.writer("No budget recommendation available yet.")
             return
-        needed = max(advice.assess_calls, advice.verify_calls, 1)
-        os.environ["SILENTBLUE_MAX_CALLS"] = str(needed)
-        os.environ["SILENTBLUE_WORKERS"] = str(advice.workers)
+        self._set_budget(max(advice.assess_calls, advice.verify_calls, advice.current_max_calls, 1), advice.workers)
+
+    def _set_budget(self, calls: int, workers: int) -> None:
+        os.environ["SILENTBLUE_MAX_CALLS"] = str(calls)
+        os.environ["SILENTBLUE_WORKERS"] = str(workers)
+        self._recommended_budget = None
         self.writer(
-            f"Applied for this session: SILENTBLUE_MAX_CALLS={needed}, "
-            f"SILENTBLUE_WORKERS={advice.workers}. Type /budget save to write ~/.silentblue/.env."
+            f"Applied for this session: SILENTBLUE_MAX_CALLS={calls}, "
+            f"SILENTBLUE_WORKERS={workers}. Type /budget save to write ~/.silentblue/.env."
         )
 
     def _budget_save(self) -> None:
@@ -1202,6 +1369,8 @@ class Session:
                 model_calls=0,
                 detail="",
                 inflight=0,
+                failed_calls=0,
+                last_failure="",
                 started_monotonic=time.monotonic(),
             )
         if self.human:
@@ -1254,8 +1423,11 @@ class Session:
             self.findings_path = Path(result.findings_path)
             self.writer(f"report  {result.findings_path}")
             self._load_report()
+        self._show_outcome(result.outcome)
         if result.exit_code:
             self.writer(f"exit: {result.exit_code}")
+        if result.findings_path and not self._stop.is_set():
+            self._offer_after_run("verify")
         if self.human:
             self._finish(done(result.message.split(";", 1)[0].strip() if result.message else "verify finished"))
 
@@ -1426,6 +1598,9 @@ class Session:
             return
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         model = draft_from_findings(self.repo.name, self.report.findings, stamp, source="detect")
+        from silentblue.threat import with_access
+
+        model = with_access(model, getattr(self.report, "access", None))
         if source == "assess":
             model = self._enrich(model)
         try:
@@ -1453,6 +1628,10 @@ class Session:
             f"{finding.case_id} {finding.rule_id} {finding.file}:{finding.line} {finding.title}"
             for finding in (self.report.findings if self.report else [])
         )
+        access = getattr(self.report, "access", None)
+        if access is not None and access.entries:
+            gaps += "\n\nEntry points:\n" + "\n".join(f"{e.label} [{e.status}] {e.file}" for e in access.entries[:80])
+            gaps += "".join(f"\n{x}" for x in model.access_lines())
         from silentblue.prompts import render_prompt
 
         tm_system, user = render_prompt(
@@ -1474,6 +1653,9 @@ class Session:
         if provider == "unknown":
             provider, name = config.model.provider, config.model.name
         self.ledger.add("threat-model", reply, provider, name)
+        from silentblue.threat import access_from_reply
+
+        model = access_from_reply(model, text)
         extra = _assumptions_from_reply(text)
         if extra:
             model = model.model_copy(update={"source": "assess", "assumptions": [*model.assumptions, *extra]})
@@ -1485,19 +1667,21 @@ class Session:
     def _ask_osv(self, pending: str, assess: bool) -> None:
         from silentblue.supply import preview_advisories
 
-        if assess:
-            self._print_estimate("assess")
         try:
-            self.writer(preview_advisories(self.repo))
+            preview = preview_advisories(self.repo)
         except SilentBlueError as exc:
             self._error(exc)
             return
+        if assess:
+            self._confirm_run(pending, "assess", fresh=pending.endswith("fresh"), preview=preview)
+            return
+        self.writer(preview)
         self.pending = pending
         self._ask("Continue? yes/no")
 
     def _ask_assess_draft(self) -> None:
         self.pending = "model-assess"
-        self._print_estimate("assess")
+        self._print_draft_estimate()
         self._ask("Continue? yes/no")
 
     def _ask(self, question: str) -> None:
@@ -1509,13 +1693,19 @@ class Session:
     def _input(self) -> str:
         return input(paint(prompt_for(bool(self.pending))))
 
-    def _print_estimate(self, profile: str) -> None:
+    def _print_draft_estimate(self) -> None:
+        from silentblue.cost import TYPICAL_CALL_INPUT_TOKENS, call_cost, format_usd, typical_output_tokens
+
         try:
-            _code, text = estimate_repo(repo=self.repo, cwd=Path.cwd(), profile=profile)
+            root = self.repo.expanduser().resolve()
+            model = configured_model(load_config(None, Path.cwd(), root, "assess").model)
+            cost = call_cost(model.provider, model.name, input_tokens=TYPICAL_CALL_INPUT_TOKENS,
+                             output_tokens=typical_output_tokens(model.provider, model.name), thinking_separate=False)
         except SilentBlueError as exc:
             self._error(exc)
             return
-        self.writer(text)
+        self.writer(f"estimated_model_calls: 1\nestimated_cost_usd: {format_usd(cost, cost is not None)}\n"
+                    f"model: {model.provider}/{model.name}")
 
     def _assume(self, text: str) -> None:
         model = load_model(self.repo, output_dir=self.output_dir, cwd=Path.cwd())
@@ -1691,6 +1881,10 @@ def _progress_line(label: str, snap: dict) -> str:
         parts.append(f"in-flight {inflight}")
     if calls:
         parts.append(f"calls {calls}")
+    failed = int(snap.get("failed_calls") or 0)
+    if failed:
+        last = str(snap.get("last_failure") or "").strip()
+        parts.append(f"failed {failed}" + (f" (last: {last})" if last else ""))
     return working("  ".join(parts))
 
 

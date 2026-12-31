@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 
-from silentblue.errors import RunError
 from silentblue.models import CASE_ID, Finding
 
 _SEVERITY = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -17,6 +16,43 @@ def case_id_for(file: str, line: int, rule_id: str, *, salt: str = "") -> str:
     payload = f"{file}|{bucket}|{rule_id}|{salt}"
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
     return f"sb1_{digest}"
+
+
+def free_case_id(finding: Finding, taken: set[str]) -> str:
+    """The first unused id for this gap. It is added to ``taken``.
+
+    The bucket id comes first, then the exact line, then a counter, so any
+    number of gaps on one line each get an id.
+    """
+
+    def mint(salt: str) -> str:
+        return case_id_for(finding.file, finding.line, finding.rule_id, salt=salt)
+
+    case_id = mint(finding.advisory_id)
+    extra = f"{finding.advisory_id}|{finding.line}" if finding.advisory_id else str(finding.line)
+    if case_id in taken:
+        case_id = mint(extra)
+    count = 2
+    while case_id in taken:
+        case_id = mint(f"{extra}#{count}")
+        count += 1
+    taken.add(case_id)
+    return case_id
+
+
+def distinct_case_ids(findings: list[Finding]) -> list[Finding]:
+    """Keep order and existing ids; give a new id to any later repeat."""
+
+    taken = {f.case_id for f in findings if CASE_ID.fullmatch(f.case_id or "")}
+    kept: set[str] = set()
+    out: list[Finding] = []
+    for finding in findings:
+        if finding.case_id in taken and finding.case_id not in kept:
+            kept.add(finding.case_id)
+            out.append(finding)
+        else:
+            out.append(finding.model_copy(update={"case_id": free_case_id(finding, taken)}))
+    return out
 
 
 def prioritize(findings: list[Finding]) -> list[Finding]:
@@ -33,33 +69,19 @@ def prioritize(findings: list[Finding]) -> list[Finding]:
             finding.advisory_id,
         ),
     )
+    # Ids already minted are claimed first, so a new gap cannot take a carried one.
     seen: set[str] = set()
-    ranked: list[Finding] = []
+    keeps: list[bool] = []
     for finding in ordered:
-        if (
+        keep = (
             finding.origin == "assessment"
-            and CASE_ID.fullmatch(finding.case_id or "")
+            and bool(CASE_ID.fullmatch(finding.case_id or ""))
             and finding.case_id not in seen
-        ):
-            case_id = finding.case_id
-            seen.add(case_id)
-            ranked.append(finding)
-            continue
-        case_id = case_id_for(
-            finding.file, finding.line, finding.rule_id, salt=finding.advisory_id
         )
-        if case_id in seen:
-            extra = finding.advisory_id or str(finding.line)
-            if finding.advisory_id:
-                extra = f"{finding.advisory_id}|{finding.line}"
-            case_id = case_id_for(
-                finding.file,
-                finding.line,
-                finding.rule_id,
-                salt=extra,
-            )
-        if case_id in seen:
-            raise RunError("duplicate case id")
-        seen.add(case_id)
-        ranked.append(finding.model_copy(update={"case_id": case_id}))
-    return ranked
+        if keep:
+            seen.add(finding.case_id)
+        keeps.append(keep)
+    return [
+        finding if keep else finding.model_copy(update={"case_id": free_case_id(finding, seen)})
+        for finding, keep in zip(ordered, keeps)
+    ]

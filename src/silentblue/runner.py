@@ -12,10 +12,11 @@ from pathlib import Path
 from silentblue import __version__
 from silentblue.checkpoints import CheckpointStore, prune_repo_runs
 from silentblue.config import load_config
-from silentblue.cost import actual_cost, estimate_spend, format_budget_advice, format_usd, recommend_budget
+from silentblue.cost import actual_cost, estimate_spend, format_budget_advice, format_usd
 from silentblue.envfile import load_operator_env
 from silentblue.errors import SilentBlueError, UsageError
-from silentblue.assess import prepare_graph
+from silentblue.assess import prepare_graph, retryable_units
+from silentblue.outcome import scan_outcome
 from silentblue.manifests import ruleset_digest
 from silentblue.model import HttpModelClient, ModelClient, configured_model
 from silentblue.models import (
@@ -91,6 +92,8 @@ def run_scan(
     actual: float | None = None
     usage_known = True
     rate_known = True
+    outcome: list[str] = []
+    outcome_cli: list[str] = []
     try:
         root = _require_repo(repo)
         repo_name = root.name
@@ -151,6 +154,8 @@ def run_scan(
             and outcomes.get("d8") in {"completed", "cached"}
             and _should_verify(config, state, outcomes)
         ):
+            if outcomes.get("d8") == "cached":
+                state = _keep_verdicts(state, _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=cwd))
             if on_status is not None:
                 on_status("stage verify started")
             ctx.on_status = on_status
@@ -159,7 +164,7 @@ def run_scan(
                 on_status(f"stage verify {state.verify_status or 'completed'}")
         degraded = state.degraded
         model_calls = state.model_calls
-        state = _attach_cost(state, config)
+        state = _attach_cost(state, config, ctx)
         estimated_cost = state.estimated_cost_usd
         rate_known = state.rate_known
         actual, actual_rate_known = actual_cost(
@@ -169,6 +174,7 @@ def run_scan(
             model_name=state.model_name,
             usage_known=state.usage_known,
             made_calls=state.model_calls > 0,
+            spent_usd=state.spent_usd,
         )
         usage_known = state.usage_known
         rate_known = rate_known and actual_rate_known
@@ -221,6 +227,32 @@ def run_scan(
             message = f"{message}; {gate}"
         if kept_note:
             message = f"{message}; {kept_note}"
+        owner_stopped = state.review_stop == "owner" or (stop_event is not None and stop_event.is_set())
+        warnings: list[str] = []
+        if state.advisories == "degraded":
+            warnings.append(_advisory_failure(state.advisory_note) + " Exit code is 1 until it completes.")
+        if degraded and not report.metrics.model_review == "incomplete":
+            warnings.append(
+                "Some model calls failed or returned unusable replies outside the file review. "
+                "Results may be incomplete; exit code is 1."
+            )
+        for surface in ("session", "cli"):
+            lines = scan_outcome(
+                report,
+                state,
+                profile=config.profile,
+                workers=config.budgets.workers,
+                max_calls=config.model.max_calls,
+                budget_exhausted=ctx.budget_exhausted or state.review_stop == "budget",
+                owner_stopped=owner_stopped,
+                surface=surface,
+                repo=str(root),
+                warnings=warnings,
+            )
+            if surface == "session":
+                outcome = lines
+            else:
+                outcome_cli = lines
     except SilentBlueError as exc:
         exit_code = exc.exit_code
         message = str(exc)
@@ -272,6 +304,8 @@ def run_scan(
         actual_cost_usd=actual,
         usage_known=usage_known,
         rate_known=rate_known,
+        outcome=outcome,
+        outcome_cli=outcome_cli,
     )
 
 
@@ -282,6 +316,8 @@ def estimate_repo(
     cwd: Path | None = None,
     profile: str | None = None,
     verify: str | bool | None = None,
+    state_dir: Path | None = None,
+    output_dir: Path | None = None,
 ) -> tuple[int, str]:
     """Print a spend-free scope preview. Model calls stay at zero."""
 
@@ -302,28 +338,28 @@ def estimate_repo(
         languages[item.language] = languages.get(item.language, 0) + 1
     primary = sorted(languages.items(), key=lambda item: (-item[1], item[0]))[0][0]
     source_files = sum(1 for item in scope.files if is_source_path(item.path, item.language))
-    review_files = source_files
-    review_note = ""
-    if config.profile == "assess":
-        from silentblue.reviewlist import build_review_list
+    from silentblue.budget import _detector_rows, advice_for, plan_assess, plan_verify
 
-        state_dir = resolve_state_dir(None, root)
-        review_paths, review_note = build_review_list(
-            root, scope, state_dir, cwd=cwd or Path.cwd()
+    work = cwd or Path.cwd()
+    state_root = resolve_state_dir(state_dir, root)
+    previous = _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=work)
+    assess_config = config if config.profile == "assess" else _budget_config(root, config_path, work)
+    assess_plan = plan_assess(root, scope, assess_config, state_root, previous=previous, output_dir=output_dir, cwd=work)
+    known = list(previous.findings) if previous is not None else _detector_rows(root, scope, assess_config, None)[1]
+    verify_plan = plan_verify(root, scope, assess_config, state_root, known)
+    review_note = assess_plan.review_note if config.profile == "assess" else ""
+    if config.profile == "assess":
+        estimate = assess_plan.estimate()
+    elif config.verify == "on":
+        estimate = plan_verify(root, scope, config, state_root, _detector_rows(root, scope, config, previous)[1]).estimate()
+    else:
+        estimate = estimate_spend(
+            profile=config.profile, source_files=source_files, max_calls=config.model.max_calls,
+            max_units=config.budgets.max_units, max_files_per_unit=config.budgets.max_files_per_unit,
+            max_excerpt_bytes=config.budgets.max_excerpt_bytes, provider=config.model.provider,
+            model_name=config.model.name, verify=config.verify,
         )
-        review_files = len(review_paths)
-    estimate = estimate_spend(
-        profile=config.profile,
-        source_files=source_files,
-        review_files=review_files,
-        max_calls=config.model.max_calls,
-        max_units=config.budgets.max_units,
-        max_files_per_unit=config.budgets.max_files_per_unit,
-        max_excerpt_bytes=config.budgets.max_excerpt_bytes,
-        provider=config.model.provider,
-        model_name=config.model.name,
-        verify=config.verify,
-    )
+    advice = advice_for(assess_plan, verify_plan)
     lines = [
         f"silentblue {__version__}",
         f"repo: {root.name}",
@@ -335,6 +371,7 @@ def estimate_repo(
         f"estimated_model_calls: {estimate.calls}",
         f"estimated_input_tokens: {estimate.input_tokens}",
         f"estimated_output_tokens: {estimate.output_tokens}",
+        f"assumed_output_tokens_per_call: {estimate.output_per_call} (thinking included)",
         f"estimated_cost_usd: {format_usd(estimate.cost_usd, estimate.rate_known)}",
         f"price_table: {estimate.price_date}",
         f"workers: {config.budgets.workers}",
@@ -345,18 +382,8 @@ def estimate_repo(
         f"follow_up_calls: {estimate.follow_up_calls}",
         f"verify_calls: {estimate.verify_calls}",
     ]
-    findings_for_advice = 0
-    previous = _previous_report(root, config.output.dirname, output_dir=None, cwd=cwd or Path.cwd())
-    if previous is not None:
-        findings_for_advice = len(previous.findings)
-    advice = recommend_budget(
-        source_files=source_files,
-        review_files=review_files if config.profile == "assess" else source_files,
-        finding_count=findings_for_advice,
-        max_files_per_unit=config.budgets.max_files_per_unit,
-        current_workers=config.budgets.workers,
-        current_max_calls=config.model.max_calls,
-    )
+    if estimate.access_calls or estimate.section_calls:
+        lines += [f"access_review_calls: {estimate.access_calls}", f"long_file_calls: {estimate.section_calls}"]
     lines.extend(format_budget_advice(advice))
     if scope.submodules:
         lines.append(f"submodules: {len(scope.submodules)}")
@@ -370,6 +397,99 @@ def estimate_repo(
     if estimate.model_name:
         lines.append(f"model: {estimate.model_provider}/{estimate.model_name}")
     return 0, "\n".join(lines)
+
+
+def _budget_config(root: Path, config_path: Path | None, cwd: Path) -> AppConfig:
+    """The assess settings a budget is planned against, even from a detect command."""
+
+    loaded = load_config(config_path, cwd, root, "assess")
+    return _apply_budget_env(_prepare_model(_apply_verify_setting(loaded, None)))
+
+
+def plan_budget(
+    *,
+    repo: Path,
+    kind: str = "assess",
+    state_dir: Path | None = None,
+    output_dir: Path | None = None,
+    cwd: Path | None = None,
+    fresh: bool = False,
+    report: FinalReport | None = None,
+):
+    """Measure the calls one command needs. ``kind`` is assess, resume, verify, or both."""
+
+    from silentblue.budget import _detector_rows, plan_assess, plan_verify
+    from silentblue.scope import collect_scope
+
+    root = _require_repo(repo)
+    work = cwd or Path.cwd()
+    load_operator_env(root, work)
+    config = _budget_config(root, None, work)
+    state_root = resolve_state_dir(state_dir, root)
+    scope = collect_scope(root, config.scope, extra_exclude_dirs={config.output.dirname})
+    if report is None:
+        report = _previous_report(root, config.output.dirname, output_dir=output_dir, cwd=work)
+    if kind == "verify":
+        return plan_verify(root, scope, config, state_root, list(report.findings) if report is not None else [])
+    saved, stage = (None, "")
+    if kind == "resume":
+        store = CheckpointStore(state_root / "runs" / _run_id(root, config))
+        match = dict(repo=str(root), tool_version=__version__, ruleset_digest=ruleset_digest())
+        # Walk forward as _run_stages does; later checkpoints can outlive a stage about to rerun.
+        for name in ("d3", "d4", "d5", "d6", "d7", "d8"):
+            loaded = store.load(name, **match) or store.load_partial(name, **match)  # type: ignore[arg-type]
+            if loaded is None:
+                break
+            saved, stage = loaded, name
+            if name == "d4" and (set(loaded.reviewed_units) < {u.unit_id for u in loaded.units} or retryable_units(loaded)):
+                break
+            if name == "d6" and "stopped" in {loaded.refute_status, loaded.miss_status}:
+                break
+    plan = plan_assess(
+        root, saved.scope if saved is not None and saved.scope is not None else scope, config, state_root,
+        previous=report, output_dir=output_dir, cwd=work, fresh=fresh, resume=saved, resume_stage=stage,
+    )
+    if kind == "both":
+        known = list(report.findings) if report is not None else _detector_rows(root, scope, config, None)[1]
+        return plan, plan_verify(root, scope, config, state_root, known)
+    return plan
+
+
+def _keep_verdicts(state: RunState, previous: FinalReport | None) -> RunState:
+    """On resume, findings already verified in this run are not checked again."""
+
+    if previous is None or previous.version != state.tool_version or previous.ruleset_digest != state.ruleset_digest:
+        return state
+    done = {(f.case_id, f.file, f.line): f for f in previous.findings if f.verification is not None}
+    return state.model_copy(update={"findings": [done.get((f.case_id, f.file, f.line), f) for f in state.findings]})
+
+
+def _remember_usage(state: RunState, config: AppConfig, ctx: StageContext, state_root: Path) -> None:
+    from silentblue.access import MODEL_ACCESS_RULES
+    from silentblue.assess import _successfully_read
+    from silentblue.budget import overloaded, record_history
+    from silentblue.roles import path_role
+
+    made = ctx.model_calls - ctx.resumed_calls
+    measured = state.usage_known and state.model_calls > 0 and not ctx.absorbed
+    scale = None
+    if measured and state.model_calls >= 5 and state.scope is not None:
+        from silentblue.budget import plan_assess
+
+        plain = state.model_copy(update={"findings": [f.model_copy(update={"verification": None}) for f in state.findings]})
+        guess = plan_assess(Path(state.repo), state.scope, config, state_root, output_dir=ctx.output_dir,
+                            cwd=ctx.cwd, after=plain, unscaled=True).estimate()
+        if guess.calls and guess.input_tokens:
+            scale = (state.input_tokens / state.model_calls) / (guess.input_tokens / guess.calls)
+    listed = set(_successfully_read(state))
+    read = sum(1 for p in listed if path_role(p) == "product")
+    new = sum(1 for f in state.findings if f.origin == "assessment" and f.rule_id not in MODEL_ACCESS_RULES and f.file in listed)
+    record_history(
+        state_root, Path(state.repo), model=f"{config.model.provider}/{config.model.name}",
+        calls=state.model_calls if measured else 0, output_tokens=state.output_tokens, input_scale=scale,
+        files_read=read, new_findings=new, workers=config.budgets.workers,
+        overloaded=overloaded(ctx.call_failures, made),
+    )
 
 
 def clean_repo(
@@ -502,18 +622,27 @@ def _run_stages(
                 tool_version=state.tool_version,
                 ruleset_digest=state.ruleset_digest,
             )
-            if loaded is not None:
+            unfinished = loaded is not None and (
+                (stage == "d4" and bool(retryable_units(loaded)))
+                or (stage == "d6" and "stopped" in {loaded.refute_status, loaded.miss_status})
+            )
+            if loaded is not None and not unfinished:
                 state = loaded.model_copy(update={"stop_after": state.stop_after})
                 ctx.note_loaded(state)
                 outcomes[stage] = "cached"
                 continue
+            if loaded is not None:
+                state = loaded.model_copy(update={"stop_after": state.stop_after})
+                ctx.note_loaded(state)
         reran = True
         before = ctx.degraded
         ctx.store = store
         state = STAGE_RUNNERS[stage](state, ctx)
         finished = True
         if stage == "d4":
-            finished = set(state.reviewed_units) >= {unit.unit_id for unit in state.units}
+            finished = set(state.reviewed_units) >= {unit.unit_id for unit in state.units} and not retryable_units(
+                state
+            )
         store.save(stage, state, complete=finished)
         outcomes[stage] = "degraded" if ctx.degraded and not before else "completed"
         if on_status is not None:
@@ -698,11 +827,7 @@ def _run_verify_pass(
         model_label=label,
     )
     if separate:
-        ctx.model_calls += v_ctx.model_calls
-        ctx.input_tokens += v_ctx.input_tokens
-        ctx.output_tokens += v_ctx.output_tokens
-        ctx.usage_known = ctx.usage_known and v_ctx.usage_known
-        ctx.degraded = ctx.degraded or v_ctx.degraded
+        ctx.absorb(v_ctx)
     return ctx.stamp(
         state.model_copy(
             update={
@@ -731,10 +856,13 @@ def _release_gate(report: FinalReport) -> str:
     reasons: list[str] = []
     if report.metrics.model_review == "incomplete":
         reasons.append("model review incomplete")
-    product = sum(1 for finding in report.findings if product_gap(finding))
+    gaps = [finding for finding in report.findings if product_gap(finding)]
+    product = len(gaps)
     if product:
         noun = "product gap" if product == 1 else "product gaps"
-        reasons.append(f"{product} {noun}")
+        unchecked = sum(1 for f in gaps if f.origin == "assessment" and f.verification is None)
+        tail = f" ({unchecked} unchecked model findings)" if unchecked else ""
+        reasons.append(f"{product} {noun}{tail}")
     if not reasons:
         return ""
     return "release gate: " + "; ".join(reasons)
@@ -779,42 +907,40 @@ def _counted(count: int) -> str:
 
 
 def _unique(reasons: list[str]) -> str:
-    ordered: list[str] = []
+    counts: dict[str, int] = {}
     for reason in reasons:
-        if reason not in ordered:
-            ordered.append(reason)
-    return ", ".join(ordered)
+        counts[reason] = counts.get(reason, 0) + 1
+    if len(counts) == 1:
+        return reasons[0]
+    return ", ".join(f"{reason} {count}" for reason, count in counts.items())
 
 
-def _attach_cost(state: RunState, config: AppConfig) -> RunState:
+def _attach_cost(state: RunState, config: AppConfig, ctx: StageContext) -> RunState:
+    from silentblue.budget import plan_assess, plan_verify
+
     source_files = 0
     if state.scope is not None:
         source_files = sum(1 for item in state.scope.files if is_source_path(item.path, item.language))
-    review_files = len(state.review_paths) if state.review_paths else source_files
-    from silentblue.roles import path_role
-
-    from silentblue.evidence import live_secret
-
-    expected = sum(
-        1
-        for item in state.findings
-        if item.rule_id != "dependency-vulnerable"
-        and not (item.rule_id == "hardcoded-secret" and live_secret(item.snippet or ""))
-        and path_role(item.file) != "specimen"
-    )
-    estimate = estimate_spend(
-        profile=config.profile,
-        source_files=source_files,
-        review_files=review_files,
-        expected_findings=expected if state.findings else None,
-        max_calls=config.model.max_calls,
-        max_units=config.budgets.max_units,
-        max_files_per_unit=config.budgets.max_files_per_unit,
-        max_excerpt_bytes=config.budgets.max_excerpt_bytes,
-        provider=config.model.provider,
-        model_name=config.model.name,
-        verify=config.verify,
-    )
+    before = state.model_copy(update={"findings": [f.model_copy(update={"verification": None}) for f in state.findings]})
+    estimate = None
+    try:
+        if state.scope is not None and config.profile == "assess":
+            estimate = plan_assess(Path(state.repo), state.scope, config, ctx.state_dir, output_dir=ctx.output_dir,
+                                   cwd=ctx.cwd, after=before).estimate()
+            if ctx.model_calls > ctx.resumed_calls:
+                _remember_usage(state, config, ctx, ctx.state_dir)
+        elif state.scope is not None and config.verify == "on":
+            estimate = plan_verify(Path(state.repo), state.scope, config, ctx.state_dir, before.findings).estimate()
+    except Exception:  # an estimate must never cost a finished scan its report
+        logger.warning("budget estimate failed", exc_info=True)
+    if estimate is None:
+        estimate = estimate_spend(
+            profile=config.profile, source_files=source_files, review_files=len(state.review_paths) or source_files,
+            max_calls=config.model.max_calls,
+            max_units=config.budgets.max_units, max_files_per_unit=config.budgets.max_files_per_unit,
+            max_excerpt_bytes=config.budgets.max_excerpt_bytes, provider=config.model.provider,
+            model_name=config.model.name, verify=config.verify,
+        )
     return state.model_copy(
         update={
             "estimated_calls": estimate.calls,

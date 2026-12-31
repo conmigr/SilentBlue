@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -80,6 +81,9 @@ class ModelReply:
     input_tokens: int | None = None
     output_tokens: int | None = None
     thinking_tokens: int | None = None
+    cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    thinking_separate: bool | None = None
 
 
 class ModelClient(Protocol):
@@ -110,12 +114,33 @@ class HttpModelClient:
         except urllib.error.HTTPError as exc:
             if exc.code in {401, 403}:
                 raise UsageError("model endpoint rejected the credential") from exc
-            raise RunError("model endpoint returned an error") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if exc.code == 429:
+                raise RunError("model endpoint rate limited the request (HTTP 429)") from exc
+            if exc.code >= 500:
+                raise RunError(f"model endpoint had a server error (HTTP {exc.code})") from exc
+            raise RunError(f"model endpoint returned an error (HTTP {exc.code})") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise RunError(f"model endpoint timed out after {self.settings.timeout_s}s") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise RunError(f"model endpoint timed out after {self.settings.timeout_s}s") from exc
             raise RunError("model endpoint was unreachable") from exc
-        text = parse_reply(self.settings.provider, raw)
-        prompt_tokens, completion_tokens = parse_usage(self.settings.provider, raw)
-        return ModelReply(text, prompt_tokens, completion_tokens, parse_thinking(self.settings.provider, raw))
+        except OSError as exc:
+            raise RunError("model endpoint was unreachable") from exc
+        provider = self.settings.provider
+        text = parse_reply(provider, raw)
+        prompt_tokens, completion_tokens = parse_usage(provider, raw)
+        thinking = parse_thinking(provider, raw)
+        cached, written = parse_cache(provider, raw)
+        return ModelReply(
+            text,
+            prompt_tokens,
+            completion_tokens,
+            thinking,
+            cached,
+            written,
+            thinking_separate(raw, thinking),
+        )
 
 
 def canonical_provider(name: str) -> str:
@@ -171,27 +196,67 @@ def route_status(settings: ModelConfig) -> list[str]:
         f"Assess key: {key}",
     ]
     try:
-        from silentblue.cost import rate_for
-
-        rate = rate_for(resolved.provider, resolved.name)
+        lines.extend(price_lines(resolved.provider, resolved.name))
     except UsageError as exc:
         lines.append(str(exc))
         return lines
-    if rate is None:
-        lines.append(
-            "Price: unknown. Set SILENTBLUE_PRICE_INPUT_PER_MILLION and "
-            "SILENTBLUE_PRICE_OUTPUT_PER_MILLION in .env."
-        )
-    else:
-        lines.append(
-            f"Price: {rate[0]} USD per million input tokens, "
-            f"{rate[1]} USD per million output tokens."
-        )
     if resolved.provider == "gemini" and "/openai" in endpoint:
         lines.append(
             "Gemini uses this OpenAI-compatible endpoint. "
             "Set SILENTBLUE_MODEL to choose Flash. Leave SILENTBLUE_BASE_URL unset."
         )
+    return lines
+
+
+def price_lines(provider: str, name: str) -> list[str]:
+    """Tier, list price, and the opt-in comparison against the provider default."""
+
+    from silentblue.model_catalog import lookup
+    from silentblue.cost import TYPICAL_CALL_INPUT_TOKENS, price_call, rates_for, typical_output_tokens
+
+    rates = rates_for(provider, name)
+    if rates is None:
+        return [
+            "Price: unknown. Set SILENTBLUE_PRICE_INPUT_PER_MILLION and "
+            "SILENTBLUE_PRICE_OUTPUT_PER_MILLION in .env."
+        ]
+    entry = lookup(provider, name)
+    lines: list[str] = []
+    if entry is not None:
+        tier = "default" if name == PROVIDERS[provider].default_model else "opt-in"
+        lines.append(f"Tier: {tier}")
+    price = f"Price: {rates.input} USD per million input tokens, {rates.output} USD per million output tokens"
+    if rates.cached_input is not None:
+        price += f", {rates.cached_input} per million cached input tokens"
+    lines.append(price + ". Thinking is billed as output.")
+    if rates.override:
+        lines.append("Price source: SILENTBLUE_PRICE_* override.")
+    elif entry is not None and entry.checked:
+        lines.append(f"Price checked: {entry.checked}")
+    if rates.long_threshold is not None:
+        lines.append(
+            f"Long context: above {rates.long_threshold:,} input tokens a request costs "
+            f"{rates.long_input} in and {rates.long_output} out per million."
+        )
+    default_name = PROVIDERS[provider].default_model
+    if name != default_name:
+        base = rates_for(provider, default_name)
+        if base is not None and not base.override:
+            mine = price_call(
+                rates,
+                input_tokens=TYPICAL_CALL_INPUT_TOKENS,
+                output_tokens=typical_output_tokens(provider, name),
+            )
+            theirs = price_call(
+                base,
+                input_tokens=TYPICAL_CALL_INPUT_TOKENS,
+                output_tokens=typical_output_tokens(provider, default_name),
+            )
+            if theirs > 0:
+                lines.append(
+                    f"Cost versus default {default_name}: about {mine / theirs:.1f}x per review call "
+                    f"(~{mine:.4f} vs ~{theirs:.4f} USD)."
+                )
     return lines
 
 
@@ -201,6 +266,12 @@ def failure_label(exc: BaseException) -> str:
     text = str(exc)
     if "rejected the credential" in text:
         return "credential"
+    if "timed out" in text:
+        return "timeout"
+    if "rate limited" in text:
+        return "rate limited"
+    if "server error" in text:
+        return "server error"
     if "unreachable" in text:
         return "unreachable"
     if "returned an error" in text:
@@ -272,8 +343,69 @@ def parse_usage(provider: str, raw: bytes) -> tuple[int | None, int | None]:
     usage = body["usage"]
     spec = PROVIDERS[canonical_provider(provider)]
     if spec.wire == "messages":
-        return _count(usage.get("input_tokens")), _count(usage.get("output_tokens"))
+        # Anthropic counts cache reads and writes outside input_tokens.
+        fresh = _count(usage.get("input_tokens"))
+        if fresh is None:
+            return None, _count(usage.get("output_tokens"))
+        extra = sum(
+            _count(usage.get(key)) or 0
+            for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
+        )
+        return fresh + extra, _count(usage.get("output_tokens"))
     return _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
+
+
+def parse_cache(provider: str, raw: bytes) -> tuple[int | None, int | None]:
+    """Read cache-hit and cache-write counts. Both are part of the input total."""
+
+    usage = _usage(raw)
+    if usage is None:
+        return None, None
+    spec = PROVIDERS[canonical_provider(provider)]
+    if spec.wire == "messages":
+        return (
+            _count(usage.get("cache_read_input_tokens")),
+            _count(usage.get("cache_creation_input_tokens")),
+        )
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        return _count(details.get("cached_tokens")), None
+    return None, None
+
+
+def thinking_separate(raw: bytes, thinking: int | None) -> bool | None:
+    """True when thinking sits outside the output count, per ``total_tokens``.
+
+    Gemini's OpenAI-compatible endpoint leaves thinking out of
+    ``completion_tokens`` but counts it in ``total_tokens``. None when the reply
+    cannot show it either way.
+    """
+
+    if not thinking:
+        return None
+    usage = _usage(raw)
+    if usage is None:
+        return None
+    total = _count(usage.get("total_tokens"))
+    prompt = _count(usage.get("prompt_tokens"))
+    completion = _count(usage.get("completion_tokens"))
+    if total is None or prompt is None or completion is None:
+        return None
+    if total >= prompt + completion + thinking:
+        return True
+    if total == prompt + completion:
+        return False
+    return None
+
+
+def _usage(raw: bytes) -> dict | None:
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeError):
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("usage"), dict):
+        return None
+    return body["usage"]
 
 
 def parse_thinking(provider: str, raw: bytes) -> int | None:

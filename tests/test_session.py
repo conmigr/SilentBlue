@@ -371,7 +371,7 @@ def test_cost_shows_the_opening_scan_and_an_nlp_call(workspace):
     assert "Work: nlp" in text
     assert "Model: grok grok-4.7" in text
     assert "Thinking: 2" in text
-    assert "Thinking tokens are reported separately" in text
+    assert "Out includes thinking, billed as output" in text
 
 
 def test_a_restart_shows_the_kept_osv_findings(workspace, monkeypatch):

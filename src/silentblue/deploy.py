@@ -27,7 +27,7 @@ from silentblue.errors import SilentBlueError, UsageError
 from silentblue.manifest import write_manifest
 from silentblue.models import DeployResult, Finding
 from silentblue.paths import is_reparse_point, is_within
-from silentblue.rank import case_id_for
+from silentblue.rank import case_id_for, distinct_case_ids
 from silentblue.redact import configure_logging, redact
 from silentblue.report import write_report
 from silentblue.runner import _require_repo
@@ -847,16 +847,7 @@ def _merge(
 ):
     kept = [item for item in report.findings if item.control_family != "deployment"]
     fresh = [_with_case(item, {finding.case_id for finding in kept}) for item in declared + observed]
-    used = {item.case_id for item in kept}
-    unique: list[Finding] = []
-    for item in fresh:
-        current = item
-        if current.case_id in used:
-            current = current.model_copy(
-                update={"case_id": case_id_for(current.file, current.line, current.rule_id, salt=str(current.line))}
-            )
-        used.add(current.case_id)
-        unique.append(current)
+    unique = distinct_case_ids([*kept, *fresh])[len(kept) :]
     account_text = "The live account was compared." if account else "The live account was not observed."
     url_text = "The named URL was requested once." if url else "No URL was named."
     sentence = (

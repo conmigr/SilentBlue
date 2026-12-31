@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlparse
 
 from silentblue import __version__
 from silentblue.casefiles import read_source
-from silentblue.errors import RunError, SilentBlueError, UsageError
+from silentblue.errors import SilentBlueError, UsageError
 from silentblue.manifest import write_manifest
 from silentblue.models import (
     CASE_ID,
@@ -24,7 +24,7 @@ from silentblue.models import (
 )
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.playbooks import PLAYBOOKS
-from silentblue.rank import case_id_for
+from silentblue.rank import case_id_for, free_case_id
 from silentblue.redact import configure_logging, redact
 from silentblue.report import _present, write_report
 from silentblue.runner import _assert_output_available, _require_repo
@@ -348,7 +348,7 @@ def _assign_ids(findings: list[Finding]) -> list[Finding]:
                 salt=f"{finding.line}:{index}",
             )
         if case_id in seen:
-            raise RunError("duplicate case id")
+            case_id = free_case_id(finding, seen)
         seen.add(case_id)
         assigned.append(finding.model_copy(update={"case_id": case_id}))
     return assigned

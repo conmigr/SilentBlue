@@ -34,6 +34,8 @@ def _isolate_operator_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
 
     monkeypatch.setenv("SILENTBLUE_DOTENV", "0")
     monkeypatch.setenv("SILENTBLUE_OUTPUT_DIR", str(tmp_path / "scans"))
+    monkeypatch.setenv("SILENTBLUE_MODELS_FILE", str(tmp_path / "models.toml"))
+    monkeypatch.setenv("SILENTBLUE_STATE_DIR", str(tmp_path.parent / f"{tmp_path.name}-state"))
 
 
 @pytest.fixture

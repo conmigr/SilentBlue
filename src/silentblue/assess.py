@@ -9,6 +9,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from silentblue.access import MODEL_ACCESS_RULES as _MODEL_ACCESS_RULES
+from silentblue.access import analyze as _analyze_access
+from silentblue.access import cites_control, is_access_finding
 from silentblue.errors import UsageError
 from silentblue.evidence import (
     fixture_secret,
@@ -32,7 +35,7 @@ from silentblue.models import (
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.playbooks import PLAYBOOKS, Playbook, playbook_for
 from silentblue.prompts import load_prompt
-from silentblue.rank import case_id_for
+from silentblue.rank import case_id_for, distinct_case_ids, free_case_id
 from silentblue.roles import path_role
 from silentblue.titles import specific_title
 from silentblue.reviewlist import build_review_list, save_reply, save_review_list
@@ -170,7 +173,7 @@ def run_d2(state: RunState, ctx: StageContext) -> RunState:
                 "objectives": [],
                 "review_paths": paths,
                 "review_note": note,
-                "findings": [*carried, *unsettled],
+                "findings": distinct_case_ids([*carried, *unsettled]),
             }
         )
     )
@@ -198,11 +201,22 @@ def run_d3(state: RunState, ctx: StageContext) -> RunState:
 def run_d4(state: RunState, ctx: StageContext) -> RunState:
     """Read each unit. A bad reply is retried once. A cited line is kept."""
 
+    from silentblue.access_review import run_access_review
+
+    state = run_access_review(state, ctx)
+    partial = dict(state.review_partial)
     findings = list(state.findings)
     dropped = list(state.dropped)
-    reviewed = list(state.reviewed_units)
-    review_skips = dict(state.review_skips)
-    review_stop = state.review_stop
+    retry = set(retryable_units(state))
+    reviewed = [unit_id for unit_id in state.reviewed_units if unit_id not in retry]
+    review_skips = {
+        path: reason for path, reason in state.review_skips.items() if not retryable_skip(reason)
+    }
+    if retry:
+        ctx.note_status(f"retrying {len(retry)} units that failed or returned an unusable reply")
+        ctx.degraded = False
+        state = state.model_copy(update={"degraded": False})
+    review_stop = ""  # a resumed run starts with a fresh decision
     done = set(reviewed)
     pending = [unit for unit in state.units if unit.unit_id not in done]
     pending_by_id = {unit.unit_id: unit for unit in pending}
@@ -227,7 +241,13 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
     )
 
     def worker(unit: WorkUnit) -> tuple[str, list[Finding], list[DroppedFinding], list[str], list[str], str]:
-        return _review_unit(repo, unit, ctx, carried, known_rows, state.run_id)
+        ctx._local.partial = {}
+        outcome = _review_unit(repo, unit, ctx, carried, known_rows, state.run_id)
+        with ctx._lock:
+            for path in unit.paths:
+                partial.pop(path, None)
+            partial.update(ctx._local.partial)
+        return outcome
 
     for unit_id, found, lost, cleared, confirmed, status in _map_work(ctx, pending, worker):
         if cleared:
@@ -244,12 +264,7 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
                 else item
                 for item in findings
             ]
-        present = {(item.file, item.line, item.rule_id) for item in findings}
-        for item in found:
-            key = (item.file, item.line, item.rule_id)
-            if key not in present:
-                findings.append(item)
-                present.add(key)
+        _add_new(findings, found)
         dropped.extend(lost)
         if status == "read":
             reviewed.append(unit_id)
@@ -274,6 +289,7 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
                     "review_skips": review_skips,
                     "review_stop": review_stop,
                     "cleared_keys": cleared_keys,
+                    "review_partial": dict(partial),
                 }
             )
         )
@@ -289,9 +305,29 @@ def run_d4(state: RunState, ctx: StageContext) -> RunState:
                 "review_skips": review_skips,
                 "review_stop": review_stop,
                 "cleared_keys": cleared_keys,
+                "review_partial": dict(partial),
             }
         )
     )
+
+
+def _add_new(findings: list[Finding], new: list[Finding]) -> list[tuple[str, int, str]]:
+    """Append findings for lines not yet recorded, each with its own case id."""
+
+    present = {(item.file, item.line, item.rule_id) for item in findings}
+    taken = {item.case_id for item in findings if item.case_id}
+    added: list[tuple[str, int, str]] = []
+    for item in new:
+        key = (item.file, item.line, item.rule_id)
+        if key in present:
+            continue
+        if item.case_id in taken:
+            item = item.model_copy(update={"case_id": free_case_id(item, taken)})
+        taken.add(item.case_id)
+        findings.append(item)
+        present.add(key)
+        added.append(key)
+    return added
 
 
 def bind_assessment(
@@ -389,17 +425,53 @@ def _review_unit(
     found, lost, cleared, confirmed, status = _one_review(
         repo, unit, ctx, carried, known_rows, run_id
     )
-    if status in {"read", "budget"}:
-        return unit.unit_id, found, lost, cleared, confirmed, status
-    found, lost, cleared, confirmed, status = _one_review(
-        repo, unit, ctx, carried, known_rows, run_id
-    )
+    if status != "read" and status != "budget":
+        found, lost, cleared, confirmed, status = _one_review(
+            repo, unit, ctx, carried, known_rows, run_id
+        )
     if status == "read":
-        return unit.unit_id, found, lost, cleared, confirmed, "read"
+        budgets = ctx.config.budgets
+        sections, unread = _later_sections(repo, unit.paths, budgets.max_excerpt_bytes, budgets.max_sections_per_file)
+        for text, starts in sections:
+            more, gone, clear, confirm, later = _one_review(repo, unit, ctx, carried, known_rows, run_id, text)
+            if later in {"unparsed", "failed"}:
+                more, gone, clear, confirm, later = _one_review(repo, unit, ctx, carried, known_rows, run_id, text)
+            if later == "budget":
+                # Leave the unit open so a resume reads the rest of these files.
+                return unit.unit_id, found, lost, cleared, confirmed, "budget"
+            if later != "read":
+                for path, first in starts.items():
+                    unread[path] = min(first, unread.get(path, first))
+                continue
+            found, lost, cleared, confirmed = [*found, *more], [*lost, *gone], [*cleared, *clear], [*confirmed, *confirm]
+        ctx._local.partial = unread
+        return unit.unit_id, found, lost, cleared, confirmed, status
     if status == "budget":
         return unit.unit_id, found, lost, cleared, confirmed, "budget"
-    reason = "unparsed" if status == "unparsed" else "call failed"
+    if status == "unparsed":
+        reason = "unparsed"
+    else:
+        failure = getattr(ctx._local, "failure", "")
+        reason = f"call failed: {failure}" if isinstance(failure, str) and failure else "call failed"
     return unit.unit_id, [], [], [], [], f"skipped:{reason}"
+
+
+def retryable_skip(reason: str) -> bool:
+    """A skip a later resume should try again. A file with no readable excerpt is not."""
+
+    return reason == "unparsed" or reason.startswith("call failed")
+
+
+def retryable_units(state: RunState) -> list[str]:
+    """Unit ids that were skipped for a failed call or an unusable reply."""
+
+    reviewed = set(state.reviewed_units)
+    return [
+        unit.unit_id
+        for unit in state.units
+        if unit.unit_id in reviewed
+        and any(retryable_skip(state.review_skips.get(path, "")) for path in unit.paths)
+    ]
 
 
 def _one_review(
@@ -409,12 +481,15 @@ def _one_review(
     carried: list[Finding],
     known_rows: list[Finding],
     run_id: str,
+    excerpts: str | None = None,
 ) -> tuple[list[Finding], list[DroppedFinding], list[str], list[str], str]:
     found: list[Finding] = []
     lost: list[DroppedFinding] = []
     if ctx.should_stop():
         return found, lost, [], [], "budget"
-    user = _review_prompt(repo, unit, ctx, carried, known_rows, _excerpts(repo, unit.paths, ctx.config.budgets.max_excerpt_bytes))
+    if excerpts is None:
+        excerpts = _excerpts(repo, unit.paths, ctx.config.budgets.max_excerpt_bytes)
+    user = _review_prompt(repo, unit, ctx, carried, known_rows, excerpts)
     raw = ctx.complete(_system_prompt(repo), user)
     _store_reply(ctx, repo, run_id, raw if raw is not None else "(no reply)")
     if raw is None:
@@ -438,7 +513,7 @@ def _one_review(
             )
             continue
         found.append(finding)
-    cleared = _cleared_ids(repo, unit, carried, clears)
+    cleared = _cleared_ids(repo, unit, carried, clears, clearing=True)
     confirmed = _cleared_ids(repo, unit, carried, confirms)
     return found, lost, cleared, confirmed, "read"
 
@@ -504,8 +579,8 @@ def _refute_open(state: RunState, ctx: StageContext, only: set[tuple[str, int, s
 def _blocks_miss(finding: Finding) -> bool:
     """True when a finding should keep the file out of the miss pass.
 
-    Secrets and hygiene rows alone should not skip authz/miss review. Latent
-    and other open product rows still mark the file dirty.
+    Secrets and hygiene rows alone should not skip authz/miss review. Other
+    open rows mark the file dirty unless it serves a request path.
     """
 
     if finding.verdict == "hygiene":
@@ -515,16 +590,38 @@ def _blocks_miss(finding: Finding) -> bool:
     return True
 
 
+def _has_access_gap(finding: Finding) -> bool:
+    return is_access_finding(finding) or finding.control_family in {"access-control", "authentication"}
+
+
+def _handler_files(state: RunState, ctx: StageContext) -> set[str]:
+    """Files on a request path. An unrelated gap there does not rule out an access gap."""
+
+    if state.scope is None:
+        return set()
+    return _open_handler_files(Path(state.repo), state.scope, state.findings, ctx.config.scope)
+
+
+def _open_handler_files(repo: Path, scope, findings: list[Finding], scope_config) -> set[str]:
+    result = _analyze_access(repo, [f.path for f in scope.files], scope_config)
+    files = {file for file, _line, _name in result.reach} | {c.entry.file for c in result.checked}
+    return files - {f.file for f in findings if _has_access_gap(f)}
+
+
+def miss_paths(repo: Path, scope, paths: list[str], findings: list[Finding], scope_config) -> list[str]:
+    """Product files the miss pass reads."""
+
+    blocked = {finding.file for finding in findings if _blocks_miss(finding)}
+    if blocked and scope is not None:
+        blocked -= _open_handler_files(repo, scope, findings, scope_config)
+    return [path for path in paths if path_role(path) == "product" and path not in blocked]
+
+
 def _miss_clean(state: RunState, ctx: StageContext) -> RunState:
     """One pass over product files that are still open for missed-control review."""
 
     repo = Path(state.repo)
-    blocked = {finding.file for finding in state.findings if _blocks_miss(finding)}
-    clean = [
-        path
-        for path in _successfully_read(state)
-        if path_role(path) == "product" and path not in blocked
-    ]
+    clean = miss_paths(repo, state.scope, _successfully_read(state), state.findings, ctx.config.scope)
     if not clean:
         return state.model_copy(update={"miss_status": "finished"})
     findings = list(state.findings)
@@ -552,17 +649,8 @@ def _miss_clean(state: RunState, ctx: StageContext) -> RunState:
         if parsed is None:
             continue
         observations, _clears, _confirms = parsed
-        present = {(item.file, item.line, item.rule_id) for item in findings}
-        for item in observations:
-            finding = _observation_to_finding(repo, unit, item)
-            if finding is None:
-                continue
-            key = (finding.file, finding.line, finding.rule_id)
-            if key in present:
-                continue
-            findings.append(finding)
-            present.add(key)
-            added.append(key)
+        new = [f for f in (_observation_to_finding(repo, unit, item) for item in observations) if f is not None]
+        added.extend(_add_new(findings, new))
     state = _stamped(ctx, findings, dropped, state, miss="finished")
     if not added or ctx.config.verify in {"auto", "on"}:
         return state
@@ -900,6 +988,7 @@ def _threat_card(
         lines.append(
             f"Boundary: {boundary.name}. Expected control: {boundary.expected_control}."
         )
+    lines.extend(model.access_lines())
     for assumption in model.assumptions[:8]:
         lines.append(f"Assumption: {assumption}")
     return "\n".join(lines)
@@ -999,6 +1088,9 @@ def _observation_to_finding(repo: Path, unit: WorkUnit, item: dict) -> Finding |
     family = playbook or category
     slug = re.sub(r"[^a-z0-9]+", "-", category.lower()).strip("-") or "observation"
     rule_id = f"assessment-{slug[:40]}"
+    if playbook == "access-control" and rule_id in _MODEL_ACCESS_RULES:
+        # Those ids belong to the access review, which ties each one to a request path.
+        rule_id = "assessment-access-control"
     severity: Severity = item["severity"] if item["severity"] in {"critical", "high", "medium", "low", "info"} else "medium"
     confidence = item["confidence"] if isinstance(item["confidence"], (int, float)) and 0 <= item["confidence"] <= 1 else 0.5
     recommendation = item["recommendation"]
@@ -1026,7 +1118,7 @@ def _observation_to_finding(repo: Path, unit: WorkUnit, item: dict) -> Finding |
     )
 
 
-def _cleared_ids(repo: Path, unit: WorkUnit, carried: list[Finding], clears: list[dict]) -> list[str]:
+def _cleared_ids(repo: Path, unit: WorkUnit, carried: list[Finding], clears: list[dict], *, clearing: bool = False) -> list[str]:
     by_id = {item.case_id: item for item in carried if item.case_id}
     chosen: list[str] = []
     for item in clears:
@@ -1040,6 +1132,8 @@ def _cleared_ids(repo: Path, unit: WorkUnit, carried: list[Finding], clears: lis
             continue
         if source_line(repo, relative, line) is None:
             continue
+        if clearing and is_access_finding(finding) and not cites_control(repo, finding, relative, line):
+            continue
         chosen.append(case_id)
     return chosen
 
@@ -1048,10 +1142,19 @@ def _match_playbook(category: str) -> str:
     text = category.lower().replace("_", "-").replace(" ", "-")
     if text in PLAYBOOKS:
         return text
+    if _ACCESS_ALIAS.search(text):
+        return "access-control"
     for playbook_id in PLAYBOOKS:
         if playbook_id in text:
             return playbook_id
     return ""
+
+
+_ACCESS_ALIAS = re.compile(
+    r"idor|bola|bfla|authori[sz]|authz|authn?-?bypass|missing-auth|unauthenticated|broken-access|"
+    r"privilege|insecure-direct|object-level|function-level|ownership|tenant|cross-user|"
+    r"data-exposure|data-leak|information-(?:exposure|disclosure|leak)|sensitive-data|privacy"
+)
 
 
 def source_line(repo: Path, relative: str, line: int, max_chars: int = 240) -> str | None:
@@ -1332,6 +1435,83 @@ def _excerpts(repo: Path, paths: list[str], max_bytes: int) -> str:
         if block:
             blocks.append(block)
     return "\n\n".join(blocks)
+
+
+_OVERLAP_LINES = 15
+
+
+def _section_spans(raw: bytes, max_bytes: int, limit: int) -> tuple[list[tuple[int, int]], int]:
+    """Line spans after the first excerpt, and the first line left unread (0 if none)."""
+
+    if len(raw) <= max_bytes:
+        return [], 0
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    done = raw[:max_bytes].count(b"\n")  # whole lines inside the first excerpt
+    if done == 0:
+        return [], 1
+    spans: list[tuple[int, int]] = []
+    while done < len(lines) and len(spans) < limit - 1:
+        start = max(1, done + 1 - _OVERLAP_LINES)
+        size = sum(len(x.encode()) + 1 for x in lines[start - 1 : done])
+        if size > max_bytes // 4:
+            start, size = done + 1, 0
+        end = done
+        while end < len(lines):
+            size += len(lines[end].encode()) + 1
+            if size > max_bytes and end > done:
+                break
+            end += 1
+        spans.append((start, end))
+        done = end
+    return spans, (done + 1 if done < len(lines) else 0)
+
+
+def _later_sections(
+    repo: Path, paths: list[str], max_bytes: int, limit: int
+) -> tuple[list[tuple[str, dict[str, int]]], dict[str, int]]:
+    """Overlapping follow-on excerpts for long files, grouped one round per call."""
+
+    rounds: list[tuple[list[str], dict[str, int]]] = []
+    unread: dict[str, int] = {}
+    for relative in paths:
+        path = repo / relative
+        if not is_within(repo, path) or is_reparse_point(path):
+            continue
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if len(raw) <= max_bytes or b"\0" in raw[:1024]:
+            continue
+        spans, left = _section_spans(raw, max_bytes, limit)
+        if left:
+            unread[relative] = left
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        for n, (start, end) in enumerate(spans):
+            if n == len(rounds):
+                rounds.append(([], {}))
+            body = "\n".join(f"{i}|{redact(lines[i - 1])[:max_bytes]}" for i in range(start, end + 1))
+            rounds[n][0].append(f"## {relative} (continued, lines {start}-{end})\n{body}")
+            rounds[n][1][relative] = start
+    return [("\n\n".join(blocks), starts) for blocks, starts in rounds], unread
+
+
+def extra_section_calls(repo: Path, sizes: dict[str, int], paths: list[str], per_unit: int, max_bytes: int, limit: int) -> int:
+    """How many follow-on calls long files add to the review."""
+
+    total = 0
+    for i in range(0, len(paths), max(1, per_unit)):
+        most = 0
+        for relative in paths[i : i + max(1, per_unit)]:
+            if sizes.get(relative, 0) > max_bytes:
+                try:
+                    raw = (repo / relative).read_bytes()
+                except OSError:
+                    continue
+                if b"\0" not in raw[:1024]:
+                    most = max(most, len(_section_spans(raw, max_bytes, limit)[0]))
+        total += most
+    return total
 
 
 def _numbered(repo: Path, relative: str, max_bytes: int) -> str | None:

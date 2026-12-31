@@ -76,7 +76,7 @@ def ledger_for(
 def ledger_from_state(state: RunState) -> CoverageLedger:
     """Ledger for a finished or partial run."""
 
-    return ledger_for(
+    ledger = ledger_for(
         state.scope,
         read=_read(state),
         skips=state.review_skips,
@@ -85,6 +85,7 @@ def ledger_from_state(state: RunState) -> CoverageLedger:
         refute=state.refute_status,
         miss=state.miss_status,
     )
+    return ledger.model_copy(update={"partial": dict(state.review_partial)}) if state.review_partial else ledger
 
 
 def _checked(

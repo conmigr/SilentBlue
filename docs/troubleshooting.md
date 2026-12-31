@@ -55,12 +55,16 @@ When you want to force a clean slate explicitly:
 
 `SILENTBLUE_MAX_CALLS` caps model round-trips for assess and for verify (they share the ceiling). `SILENTBLUE_WORKERS` is parallel review units. Defaults (often 4 workers / 40 calls) are a safety ceiling, not a promise to cover every finding.
 
-After open or `estimate`, Silent Blue prints `recommended_workers`, `recommended_max_calls_assess`, and `recommended_max_calls_verify`. A `budget_warning` means the current ceilings are too small for a full assess+verify on that repository.
+After open or `estimate`, Silent Blue prints `recommended_workers`, `recommended_max_calls_assess`, and `recommended_max_calls_verify`. A `budget_warning` means the current ceilings are too small for a full assess+verify on that repository. These counts reuse the findings in an existing report. Without one, `estimate` runs the detectors locally, so it takes about as long as a detect scan.
 
 Inside `run`:
 
-- Answer `yes` when asked to apply recommendations, or type `/budget apply`.
-- Or set one value: `/budget max_calls 2500`, `/budget workers 16`.
+- `/scan assess`, `/scan resume`, and `/verify` measure that run first and ask before raising `max_calls` or changing `workers`. Rows marked `~` are assumptions; earlier runs refine them through `budget-history.json` in the state directory.
+- Answer `yes` when asked to apply recommendations, or type `/budget apply`. Applying never lowers `max_calls`.
+- If a run still runs out of calls, the session measures what is left and offers a budget for it. A resume budget includes the calls already spent.
+- Or set one value: `/budget max_calls 2500`, `/budget workers 8`.
+- Recommended workers stop at 12. Most provider accounts time out or rate limit above about a dozen parallel calls; when they do, the live line shows `failed N (last: timeout)` and the Outcome block says to lower workers. The next budget offer also lowers them. A value set with `/budget workers` is kept for the session.
+- On a repository with 1,000 or more review files, the advice also warns that a full assess can add thousands of unchecked model findings. Accepting a threat model first narrows assess to changed and cited files.
 - `/budget save` writes the current process values to `~/.silentblue/.env` for later sessions.
 - Editing `.env` alone does not change an already-open session; apply in-session, or quit and start `run` again after save.
 
@@ -83,7 +87,7 @@ If `certifi` is installed for that Python and its file sits outside the reposito
 ## Second-layer verification (`verify`) and custom prompts
 
 - **Verification skipped or budget stopped:** `detect` skips verification unless `--verify` or `SILENTBLUE_VERIFY=on` is set (keeping `detect` at 0 model calls). `assess` runs verification automatically (`verify: auto`). Use `--no-verify` to opt out for a run, or set `SILENTBLUE_VERIFY_PROVIDER` and `SILENTBLUE_VERIFY_MODEL` to route verification to a stronger model than D4.
-- **Verify looks idle:** Progress used to appear only after the whole worker pool finished; it now streams as each finding completes, shows `building packet` / `calling model` / in-flight counts, and refreshes elapsed time every few seconds. Type `/status` for the same counters. If an old session has been silent for a long time, stop it (`/quit` or Ctrl+C) and start a new `run` with this build before `/verify` again.
+- **Verify looks idle:** Progress used to appear only after the whole worker pool finished; it now streams as each finding completes, shows `building packet` / `calling model` / in-flight counts, and refreshes elapsed time every few seconds. Type `/status` for the same counters. If an old session has been silent for a long time, stop it (`/stop`, `/quit`, or Ctrl+C) and start a new `run` with this build before `/verify` again.
 - **Custom prompt override rejected:** `SILENTBLUE_PROMPTS_DIR` must point to a real directory outside the repository being scanned (symlinks and in-repo paths are refused). Editing an override updates `ruleset_digest` so stale checkpoints are not reused.
 
 ## OSV could not be reached
@@ -108,7 +112,7 @@ Type `/scan osv` and then `yes` to query again.
 
 ## Help topics and how-it-works questions
 
-`/help` is short. Topic help adds a **How it works** section: `/help scan`, `/help budget`, `/help model`, `/help verify`, `/help findings`. Plain-language questions map to the same text: `how does the model work?`, `how is the model used?`, `how does budget work?`, `what does a rescan do?`, `explain verify`. `what model am I using?` is separate and only names the configured route.
+`/help` is short. Topic help adds a **How it works** section: `/help scan`, `/help budget`, `/help model`, `/help verify`, `/help findings`, and `/help results` (the Outcome block; also `what happened`). Plain-language questions map to the same text: `how does the model work?`, `how is the model used?`, `how does budget work?`, `what does a rescan do?`, `explain verify`. `what model am I using?` is separate and only names the configured route.
 
 ## Which model is configured
 
@@ -124,9 +128,43 @@ Inside `run`, ask `what model am I using?`. `/status` and `python -m silentblue 
 
 See [Budget warnings and call ceilings](#budget-warnings-and-call-ceilings) when the estimate or open print looks under-provisioned.
 
-Exit 2 means the run was refused before a report. Exit 1 with `assessment degraded` means the report was written and a model call failed. The finish line names the failure: `credential`, `unreachable`, `endpoint error`, or `empty reply`. `model endpoint rejected the credential` is the key. `model endpoint was unreachable` is the network or `SILENTBLUE_BASE_URL`.
+Exit 2 means the run was refused before a report. Exit 1 with `assessment degraded` means the report was written and a model call failed. The finish line names each failure with a count, for example `312 calls failed: timeout 300, rate limited 12`:
+
+| Label | Meaning | What to do |
+| --- | --- | --- |
+| `timeout` | No reply within `timeout_s` (60 s by default). Usually too many parallel calls. | `/budget workers 8` (or lower), then `/scan resume` |
+| `rate limited` | HTTP 429 from the provider. | Same as timeout |
+| `server error` | HTTP 5xx from the provider. | Wait, then `/scan resume` |
+| `unreachable` | Network or DNS failure. | Check the network and `SILENTBLUE_BASE_URL` |
+| `credential` | HTTP 401/403. | Fix `SILENTBLUE_API_KEY` |
+| `endpoint error` | Another HTTP error, often a bad model name. | Check `SILENTBLUE_MODEL` |
+| `empty reply` | The provider answered with no text. | `/scan resume` |
 
 `The model was not called` means this scan made no request. `The model ran and returned no token counts` means the replies arrived without usage. `N calls returned tokens` means the model answered. `assessment gaps added: 0` with `Model review complete` means the model read the list and named no new gap. `model review incomplete` means at least one list path was not read. The process exits 1, the title says Partial, and the next step is `/scan resume`. An open non-latent product gap also exits 1 with `release gate`. A test secret, a specimen, a docs, vendor, or generated row, a `latent` row, and a verified-dismissed row do not.
+
+## Reading the Outcome block
+
+Every scan and verify ends with an `Outcome` block: what happened, where the findings came from, whether the release gate passed, why the run stopped short, and one next step. `/help results` explains each line, and `/status` repeats the release gate and next step later. For example, a large assess that overran its provider prints:
+
+```text
+Outcome
+  Model review   partial: 2,173 of 21,805 listed files read (9%)
+    read              543 units
+    reply unusable    2,410 units (the model answered, but not in the shape the review needs)
+    call failed       1,960 units (timeout 1,900, rate limited 60)
+    not started       539 units
+  Findings       10,573 product gaps
+    detectors         6,043 (rule matches in the code)
+    model, unchecked  4,530 (leads from the model review; not yet verified)
+  Release gate   failed: model review incomplete; 10,573 product gaps open
+  Why            Most failed calls timed out. 24 parallel workers is likely more than the provider accepts at once.
+  Next step      /budget workers 12, then /scan resume (retries 4,909 units).
+```
+
+- **A unit** is a few files (`max_files_per_unit`, 4 by default) sent in one call. A unit that fails twice is skipped, not retried in the same run.
+- **`/scan resume` retries skipped units.** Units whose call failed or whose reply was unusable are queued again, along with units not started. Files with no readable text are not retried.
+- **Model, unchecked** findings are leads the model named while reading. They count toward the release gate until `/verify` confirms or dismisses them. A larger budget reads more files, so on a large repository it can add thousands of them. The HTML and PDF summary states the same count.
+- **The live line** shows `failed N (last: timeout)` as soon as calls start failing. If that count climbs quickly, type `/stop`, lower workers, then `/scan resume`. `/stop` keeps finished work; `/quit` also stops the run, then leaves the session.
 
 `/model draft` makes no model call. `/model draft assess` and `/scan assess` ask for `yes` before they spend.
 

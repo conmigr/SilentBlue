@@ -1,0 +1,592 @@
+# Synthetic access-control corpus. Each case is a small app.
+# "=== name | expected,rules" starts a case. "--- path" starts a file.
+# "[[vulnerable>>>fixed]]" expands into a vulnerable app and a fixed twin that must stay clean.
+
+=== gradio-ui-login | auth-enforced-in-ui-only
+--- dashboard.py
+import gradio as gr
+import pandas as pd
+import sqlite3
+
+def check_login(user, pw):
+    if verify_credentials(user, pw):
+        return gr.update(visible=False), gr.update(visible=True)
+    return gr.update(visible=True), gr.update(visible=False)
+
+def load_customers():
+    conn = sqlite3.connect("crm.db")
+    return pd.read_sql("SELECT name, email, balance FROM customers", conn)
+
+with gr.Blocks() as demo:
+    with gr.Column() as login_col:
+        user = gr.Textbox()
+        pw = gr.Textbox(type="password")
+        go = gr.Button("Login")
+    with gr.Column(visible=False) as main_col:
+        table = gr.Dataframe()
+        refresh = gr.Button("Refresh")
+    go.click(check_login, [user, pw], [login_col, main_col])
+    refresh.click(fn=load_customers, outputs=table)
+
+demo.launch([[>>>auth=verify_credentials]])
+
+=== gradio-mounted-outside-middleware | endpoint-missing-auth
+--- main.py
+import gradio as gr
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from ui import demo
+
+app = FastAPI()
+
+@app.middleware("http")
+async def auth_gate(request: Request, call_next):
+    if request.url.path.startswith("[[/api>>>/]]"):
+        if not request.headers.get("authorization"):
+            return JSONResponse({"detail": "no"}, status_code=401)
+    return await call_next(request)
+
+app = gr.mount_gradio_app(app, demo, path="/dashboard")
+--- ui.py
+import gradio as gr
+from store import fetch_accounts
+
+def show():
+    return fetch_accounts()
+
+with gr.Blocks() as demo:
+    out = gr.Dataframe()
+    demo.load(show, None, out)
+--- store.py
+from db import engine
+
+def fetch_accounts():
+    return engine.execute("SELECT * FROM accounts").fetchall()
+
+=== chat-similar-questions | retrieval-without-owner-scope
+--- app/api.py
+from fastapi import APIRouter, Depends
+from app.deps import get_current_user
+from app.search import related_questions, remember
+
+router = APIRouter()
+
+@router.post("/chat")
+def chat(question: str, user=Depends(get_current_user)):
+    related = related_questions(question, user.id)
+    remember(question, user.id)
+    return {"related": related}
+--- app/search.py
+from langchain_chroma import Chroma
+
+history_store = Chroma(collection_name="past_questions")
+
+def related_questions(question, owner):
+    hits = history_store.similarity_search(question, k=5[[>>>, filter={"user_id": owner}]])
+    return [h.page_content for h in hits]
+
+def remember(question, owner):
+    history_store.add_texts([question], metadatas=[{"user_id": owner}])
+
+=== fastapi-auth | endpoint-missing-auth
+--- main.py
+from fastapi import FastAPI, Depends
+from security import get_current_user
+from db import db, Invoice
+
+app = FastAPI()
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+@app.get("/me/invoices")
+def mine(user=Depends(get_current_user)):
+    return db.query(Invoice).filter(Invoice.owner_id == user.id).all()
+
+@app.get("/invoices/export")
+def export_all([[>>>user=Depends(get_current_user)]]):
+    return db.query(Invoice).all()
+
+=== fastapi-idor | idor-missing-owner-check
+--- main.py
+from fastapi import FastAPI, Depends, HTTPException
+from security import get_current_user
+from crud import load_invoice
+
+app = FastAPI()
+
+@app.get("/invoices/{invoice_id}")
+def read_invoice(invoice_id: int, user=Depends(get_current_user)):
+    invoice = load_invoice(invoice_id)
+[[>>>    if invoice.owner_id != user.id:
+        raise HTTPException(status_code=404)]]
+    return invoice
+--- crud.py
+from db import session, Invoice
+
+def load_invoice(pk):
+    return session.get(Invoice, pk)
+
+=== fastapi-router-dep | endpoint-missing-auth
+--- main.py
+from fastapi import FastAPI, Depends
+from security import verify_token
+import billing, reports
+
+app = FastAPI()
+app.include_router(billing.router, prefix="/billing", dependencies=[Depends(verify_token)])
+app.include_router(reports.router, prefix="/reports"[[>>>, dependencies=[Depends(verify_token)] ]] )
+--- billing.py
+from fastapi import APIRouter
+from db import conn
+router = APIRouter()
+
+@router.get("/all")
+def all_bills():
+    return conn.execute("SELECT * FROM bills").fetchall()
+--- reports.py
+from fastapi import APIRouter
+from db import conn
+router = APIRouter()
+
+@router.get("/all")
+def all_reports():
+    return conn.execute("SELECT * FROM reports").fetchall()
+
+=== fastapi-long-file | idor-missing-owner-check
+--- main.py
+from fastapi import FastAPI, Depends
+from security import get_current_user
+from db import cursor
+
+app = FastAPI()
+@@PAD@@
+@app.delete("/documents/{doc_id}")
+def remove(doc_id: str, user=Depends(get_current_user)):
+    cursor.execute("DELETE FROM documents WHERE id = %s[[>>> AND owner_id = %s]]", (doc_id,[[>>> user.id]]))
+    return {"deleted": True}
+
+=== flask-auth | endpoint-missing-auth
+--- app.py
+from flask import Flask, jsonify
+from flask_login import login_required, current_user
+from models import Order
+
+app = Flask(__name__)
+
+@app.route("/orders")
+@login_required
+def orders():
+    return jsonify([o.id for o in Order.query.filter_by(user_id=current_user.id)])
+
+@app.route("/admin/orders", methods=["DELETE"])
+[[>>>@login_required]]
+def purge():
+    Order.query.delete()
+    return "", 204
+
+=== flask-idor | idor-missing-owner-check
+--- app.py
+from flask import Flask, request, jsonify
+from flask_login import login_required, current_user
+from models import Order
+
+app = Flask(__name__)
+
+@app.route("/order")
+@login_required
+def order():
+    oid = request.args.get("order_id")
+    row = Order.query.filter_by(id=oid[[>>>, user_id=current_user.id]]).first()
+    return jsonify(row.to_dict())
+
+=== flask-retrieval | retrieval-without-owner-scope
+--- app.py
+import chromadb
+from flask import Flask, request, jsonify
+from flask_login import login_required, current_user
+
+app = Flask(__name__)
+collection = chromadb.Client().get_or_create_collection("user_queries")
+
+@app.post("/ask")
+@login_required
+def ask():
+    q = request.json["question"]
+    found = collection.query(query_texts=[q], n_results=3[[>>>, where={"user": current_user.id}]])
+    collection.add(documents=[q], ids=[q[:8]], metadatas=[{"user": current_user.id}])
+    return jsonify(found)
+
+=== django-auth | endpoint-missing-auth
+--- shop/urls.py
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    path("orders/", views.orders),
+    path("orders/export/", views.export_orders),
+]
+--- shop/views.py
+from django.contrib.auth.decorators import login_required
+from django.http import JsonResponse
+from .models import Order
+
+@login_required
+def orders(request):
+    return JsonResponse(list(Order.objects.filter(owner=request.user).values()), safe=False)
+
+[[>>>@login_required]]
+def export_orders(request):
+    return JsonResponse(list(Order.objects.all().values()), safe=False)
+
+=== django-idor | idor-missing-owner-check
+--- shop/urls.py
+from django.urls import path
+from . import views
+
+urlpatterns = [path("orders/<int:order_id>/", views.order_detail)]
+--- shop/views.py
+from django.contrib.auth.decorators import login_required
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404
+from .models import Order
+
+@login_required
+def order_detail(request, order_id):
+    order = get_object_or_404(Order, pk=order_id[[>>>, owner=request.user]])
+    return JsonResponse({"total": order.total})
+
+=== drf-viewset | idor-missing-owner-check
+--- api/urls.py
+from rest_framework.routers import DefaultRouter
+from .views import NoteViewSet
+
+router = DefaultRouter()
+router.register("notes", NoteViewSet)
+urlpatterns = router.urls
+--- api/views.py
+from rest_framework import viewsets, permissions
+from .models import Note
+
+class NoteViewSet(viewsets.ModelViewSet):
+    permission_classes = [permissions.IsAuthenticated]
+    [[queryset = Note.objects.all()>>>def get_queryset(self):
+        return Note.objects.filter(owner=self.request.user)]]
+
+=== django-retrieval | retrieval-without-owner-scope
+--- chat/urls.py
+from django.urls import path
+from . import views
+urlpatterns = [path("chat/search/", views.search)]
+--- chat/views.py
+from django.contrib.auth.decorators import login_required
+from django.db import connection
+from django.http import JsonResponse
+
+@login_required
+def search(request):
+    term = request.GET["q"]
+    with connection.cursor() as cur:
+        cur.execute("SELECT body FROM chat_history WHERE body ILIKE %s[[>>> AND user_id = %s]]", [term[[>>>, request.user.id]]])
+        return JsonResponse(cur.fetchall(), safe=False)
+
+=== streamlit-auth | endpoint-missing-auth
+--- pages/mine.py
+import streamlit as st
+from db import conn
+
+if not st.user.is_logged_in:
+    st.login()
+    st.stop()
+if st.button("Show"):
+    st.write(conn.execute("SELECT * FROM notes WHERE owner = ?", (st.user.email,)).fetchall())
+--- pages/admin.py
+import streamlit as st
+from db import conn
+[[>>>
+if not st.user.is_logged_in:
+    st.stop()]]
+if st.button("Show all"):
+    st.write(conn.execute("SELECT * FROM notes").fetchall())
+
+=== streamlit-idor | idor-missing-owner-check
+--- app.py
+import streamlit as st
+from db import conn
+
+if not st.user.is_logged_in:
+    st.stop()
+report_id = st.text_input("Report")
+row = conn.execute("SELECT * FROM reports WHERE id = ?[[>>> AND owner = ?]]", (report_id,[[>>> st.user.email]])).fetchone()
+st.write(row)
+
+=== streamlit-retrieval | retrieval-without-owner-scope
+--- app.py
+import streamlit as st
+from langchain_community.vectorstores import FAISS
+from store import past_questions
+
+if not st.user.is_logged_in:
+    st.stop()
+prompt = st.chat_input("Ask")
+if prompt:
+    docs = past_questions.similarity_search(prompt, k=3[[>>>, filter={"user": st.user.email}]])
+    st.write([d.page_content for d in docs])
+
+=== dash-auth | app-auth-not-found
+--- app.py
+import dash
+from dash import Input, Output, callback
+import dash_auth
+from db import conn
+
+app = dash.Dash(__name__)
+[[>>>auth = dash_auth.BasicAuth(app, USERS)]]
+
+@callback(Output("grid", "data"), Input("go", "n_clicks"))
+def update(n):
+    return conn.execute("SELECT * FROM employees").fetchall()
+
+=== dash-idor | idor-missing-owner-check
+--- app.py
+import dash, dash_auth
+from dash import Input, Output, callback
+from flask_login import current_user
+from db import conn
+
+app = dash.Dash(__name__)
+auth = dash_auth.BasicAuth(app, USERS)
+
+@callback(Output("grid", "data"), Input("acct", "value"))
+def update(account_id):
+    return conn.execute("SELECT * FROM statements WHERE account_id = ?[[>>> AND owner_id = ?]]", (account_id,[[>>> current_user.id]])).fetchall()
+
+=== dash-retrieval | retrieval-without-owner-scope
+--- app.py
+import dash, dash_auth
+from dash import Input, Output, callback
+from flask_login import current_user
+from vectors import chat_history_index
+
+app = dash.Dash(__name__)
+auth = dash_auth.BasicAuth(app, USERS)
+
+@callback(Output("out", "children"), Input("q", "value"))
+def similar(text):
+    return [d.page_content for d in chat_history_index.similarity_search(text[[>>>, filter={"user_id": current_user.id}]])]
+
+=== gradio-idor | idor-missing-owner-check
+--- app.py
+import gradio as gr
+from db import conn
+
+def lookup(ticket_id, request: gr.Request):
+    return conn.execute("SELECT body FROM tickets WHERE id = ?[[>>> AND owner = ?]]", (ticket_id,[[>>> request.username]])).fetchall()
+
+demo = gr.Interface(fn=lookup, inputs="text", outputs="text")
+demo.launch(auth=check)
+
+=== gradio-retrieval | retrieval-without-owner-scope
+--- app.py
+import gradio as gr
+from vectors import previous_queries
+
+def respond(message, history, request: gr.Request):
+    hits = previous_queries.similarity_search(message[[>>>, filter={"user": request.username}]])
+    return "\n".join(h.page_content for h in hits)
+
+demo = gr.ChatInterface(respond)
+demo.launch(auth=check)
+
+=== express-auth | endpoint-missing-auth
+--- server.js
+const express = require("express");
+const { requireAuth } = require("./auth");
+const db = require("./db");
+const app = express();
+
+app.get("/api/me/notes", requireAuth, async (req, res) => {
+  res.json(await db.query("SELECT * FROM notes WHERE user_id = $1", [req.user.id]));
+});
+
+app.get("/api/notes/export", [[>>>requireAuth, ]]async (req, res) => {
+  res.json(await db.query("SELECT * FROM notes"));
+});
+
+=== express-idor | idor-missing-owner-check
+--- server.js
+const express = require("express");
+const { requireAuth } = require("./auth");
+const app = express();
+app.use("/api", requireAuth, require("./routes/notes"));
+--- routes/notes.js
+const router = require("express").Router();
+const { getNote } = require("../services/notes");
+
+router.get("/notes/:id", async (req, res) => {
+  const { id } = req.params;
+  res.json(await getNote(id, req.user.id));
+});
+module.exports = router;
+--- services/notes.js
+const prisma = require("../prisma");
+
+async function getNote(noteId, owner) {
+  return prisma.note.findFirst({
+    where: { id: noteId[[>>>, userId: owner]] },
+  });
+}
+module.exports = { getNote };
+
+=== express-retrieval | retrieval-without-owner-scope
+--- server.js
+const express = require("express");
+const { Pinecone } = require("@pinecone-database/pinecone");
+const { requireAuth } = require("./auth");
+const app = express();
+const index = new Pinecone().index("chat-history");
+
+app.post("/chat", requireAuth, async (req, res) => {
+  const vector = await embed(req.body.message);
+  const similar = await index.query({ vector, topK: 5, includeMetadata: true[[>>>, filter: { userId: req.user.id }]]});
+  await index.upsert([{ id: String(Date.now()), values: vector, metadata: { text: req.body.message, userId: req.user.id } }]);
+  res.json(similar.matches.map((m) => m.metadata.text));
+});
+
+=== next-auth | endpoint-missing-auth
+--- app/api/notes/route.ts
+import { auth } from "@/auth";
+import { prisma } from "@/lib/prisma";
+
+export async function GET() {
+  const session = await auth();
+  if (!session) return new Response("no", { status: 401 });
+  return Response.json(await prisma.note.findMany({ where: { userId: session.user.id } }));
+}
+--- app/api/export/route.ts
+import { auth } from "@/auth";
+import { prisma } from "@/lib/prisma";
+
+export async function GET() {
+[[>>>  const session = await auth();
+  if (!session) return new Response("no", { status: 401 });]]
+  return Response.json(await prisma.note.findMany());
+}
+
+=== next-idor | idor-missing-owner-check
+--- app/api/notes/[id]/route.ts
+import { auth } from "@/auth";
+import { prisma } from "@/lib/prisma";
+
+export async function DELETE(req: Request, { params }: { params: { id: string } }) {
+  const session = await auth();
+  if (!session) return new Response("no", { status: 401 });
+  await prisma.note.delete({ where: { id: params.id[[>>>, userId: session.user.id]] } });
+  return Response.json({ ok: true });
+}
+
+=== next-action-retrieval | retrieval-without-owner-scope
+--- app/actions.ts
+"use server";
+import { auth } from "@/auth";
+import { pastQuestions } from "@/lib/vectors";
+
+export async function similarQuestions(question: string) {
+  const session = await auth();
+  if (!session) throw new Error("Unauthorized");
+  const hits = await pastQuestions.similaritySearch(question, 4[[>>>, { userId: session.user.id }]]);
+  return hits.map((h) => h.pageContent);
+}
+
+=== websocket-auth | endpoint-missing-auth
+--- main.py
+from fastapi import FastAPI, Depends, WebSocket
+from security import get_current_user
+from db import conn
+app = FastAPI()
+
+@app.get("/feed")
+def feed(user=Depends(get_current_user)):
+    return conn.execute("SELECT * FROM feed").fetchall()
+
+@app.websocket("/ws/feed")
+async def live(websocket: WebSocket[[>>>, user=Depends(get_current_user)]]):
+    await websocket.accept()
+    await websocket.send_json(conn.execute("SELECT * FROM feed").fetchall())
+
+=== graphql-idor | idor-missing-owner-check
+--- schema.py
+import strawberry
+from db import session, Order
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    def order(self, info, order_id: int) -> str:
+        row = session.get(Order, order_id)
+[[>>>        if row.user_id != info.context.user.id:
+            raise PermissionError()]]
+        return row.total
+
+=== fail-open | auth-fails-open
+--- auth.py
+from fastapi import HTTPException, Header
+import os
+
+def verify_api_key(x_api_key: str = Header(None)):
+    if not settings.API_KEY:
+        [[return True>>>raise HTTPException(status_code=503)]]
+    if x_api_key != settings.API_KEY:
+        raise HTTPException(status_code=401)
+    return True
+
+=== spoofed-header | identity-from-request
+--- main.py
+from fastapi import FastAPI, Request, Depends
+from security import get_current_user
+from db import conn
+app = FastAPI()
+
+@app.get("/balance")
+def balance(request: Request, user=Depends(get_current_user)):
+    uid = [[request.headers.get("X-User-Id")>>>user.id]]
+    return conn.execute("SELECT amount FROM balances WHERE user_id = %s", (uid,)).fetchone()
+
+=== s3-download | idor-missing-owner-check
+--- main.py
+from fastapi import FastAPI, Depends
+from security import get_current_user
+import boto3
+s3 = boto3.client("s3")
+app = FastAPI()
+
+@app.get("/files/{file_key}")
+def download(file_key: str, user=Depends(get_current_user)):
+    return s3.generate_presigned_url("get_object", Params={"Bucket": "uploads", "Key": [[file_key>>>f"{user.id}/{file_key}"]]})
+
+=== public-catalog |
+--- main.py
+from fastapi import FastAPI, Depends
+from security import get_current_user
+from db import session, Product
+app = FastAPI()
+
+@app.get("/products/{product_id}")
+def product(product_id: int, user=Depends(get_current_user)):
+    return session.get(Product, product_id)
+
+@app.post("/login")
+def login(email: str):
+    return session.query(Product).filter_by(id=email).first()
+
+=== shared-knowledge-base |
+--- main.py
+from fastapi import FastAPI, Depends
+from security import get_current_user
+from vectors import knowledge_base
+app = FastAPI()
+
+@app.get("/help")
+def help_search(q: str, user=Depends(get_current_user)):
+    return [d.page_content for d in knowledge_base.similarity_search(q)]
