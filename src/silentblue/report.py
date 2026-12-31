@@ -115,6 +115,11 @@ def build_report(
             tail += " Model review complete."
         tail += _pass_sentence("Refute", coverage_status(state, "refute"))
         tail += _pass_sentence("Miss", coverage_status(state, "miss"))
+        if metrics.model_review != "incomplete" and ("stopped" in {state.refute_status, state.miss_status}
+                                                     or state.verify_status == "partial"):
+            from silentblue.outcome import stopped_at
+
+            tail += f" {stopped_at(state)}. Resume with /scan resume."
         if state.review_stop == "budget":
             tail += " The call budget stopped the review."
         elif state.review_stop == "owner":

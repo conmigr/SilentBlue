@@ -377,6 +377,12 @@ def _slash(raw: str, lowered: str) -> Decision | None:
         if _SKILL_NAME.fullmatch(name):
             return Decision("tool", command=f"/prompt {name}")
         return Decision("refuse", reason="tool")
+    parts = lowered.split()
+    if parts and parts[-1].isdigit() and " ".join(parts[:-1]) in {"/scan resume", "/resume", "/verify"}:
+        head = "/verify" if parts[0] == "/verify" else "/scan resume"
+        return Decision("tool", command=f"{head} {parts[-1]}")
+    if lowered == "/resume":
+        return Decision("tool", command="/scan resume")
     if lowered.startswith("/budget "):
         parts = lowered.split()
         if len(parts) == 2 and parts[1] in {"apply", "save"}:

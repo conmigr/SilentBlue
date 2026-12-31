@@ -146,6 +146,9 @@ def scan(
         "--verify/--no-verify",
         help="Enable or disable the second-layer verification agent for this scan.",
     ),
+    max_calls: int | None = typer.Option(
+        None, "--max-calls", min=1, help="Model calls allowed for this invocation, including a resume."
+    ),
 ) -> None:
     """Scan a repository and write the selected report formats."""
 
@@ -169,6 +172,7 @@ def scan(
         formats=selected,
         osv=True if osv else None,
         verify=verify,
+        max_calls=max_calls,
     )
     stream = sys.stderr if result.exit_code else sys.stdout
     lines = [
@@ -201,6 +205,7 @@ def verify(
         "--format",
         help="Comma-separated list: json, md, sarif, html, pdf, yaml.",
     ),
+    max_calls: int | None = typer.Option(None, "--max-calls", min=1, help="Model calls allowed for this invocation."),
 ) -> None:
     """Run the second-layer verification agent on an existing report."""
 
@@ -217,6 +222,7 @@ def verify(
         output_dir=output_dir,
         cwd=Path.cwd(),
         formats=selected,
+        max_calls=max_calls,
     )
     stream = sys.stderr if result.exit_code else sys.stdout
     lines = [

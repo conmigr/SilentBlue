@@ -88,8 +88,10 @@ Commands
   /scan assess osv      Assess, then OSV. Asks first
   /scan resume          Continue assess: read units not started yet, and retry
                         units whose call failed or whose reply was unusable
+  /scan resume N        Continue with up to N more calls
   /stop                 Stop the running scan after calls in flight; resume later
   /verify               Second-layer check of findings (uses model). Asks first
+  /verify N             Verify with up to N calls
   /clean                Clear prior reports, cases, and checkpoints
   /deploy               Review deployment files. Asks first
 
@@ -127,6 +129,11 @@ How budget works
   SILENTBLUE_MAX_CALLS caps model round-trips for assess and for verify.
   The default (often 40) is a safety ceiling, not a promise to cover every
   finding. Large reports need a higher ceiling or verify will stop early.
+  max_calls has no upper limit. It applies to each run and each resume.
+  When calls run out, progress is saved and the outcome says where the run
+  stopped and how many more calls it needs. Answer yes to continue with
+  that many, type another number, or answer no and /scan resume later.
+  SILENTBLUE_MAX_COST_USD optionally caps spending in dollars.
   SILENTBLUE_WORKERS is how many review units run in parallel.
   Before each assess, resume, or verify, Silent Blue measures that run: the
   review list, long files, entry points, the miss pass, and the findings

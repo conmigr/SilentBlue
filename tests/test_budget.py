@@ -13,7 +13,7 @@ from silentblue.budget import BudgetPlan, Step, load_history, overloaded, record
 from silentblue.model import ModelReply
 from silentblue.models import FinalReport, Finding
 from silentblue.rank import case_id_for, distinct_case_ids, prioritize
-from silentblue.runner import estimate_repo, plan_budget, run_scan
+from silentblue.runner import estimate_repo, plan_budget, run_scan, saved_progress
 from silentblue.session import run_session
 
 SQL = 'def lookup(conn, name):\n    conn.execute("SELECT " + name)\n'
@@ -112,18 +112,67 @@ def test_verify_plan_counts_findings_left(workspace):
     assert plan.expected == len(report.findings) > 0
 
 
-def test_resume_plan_adds_spent_calls_and_finishes(workspace, monkeypatch):
+def test_resume_plan_counts_only_new_calls_and_finishes(workspace, monkeypatch):
     _repo(workspace)
     monkeypatch.setenv("SILENTBLUE_MAX_CALLS", "2")
-    _, report = _scan(workspace, Model())
+    result, report = _scan(workspace, Model())
     assert report.coverage.unread
     plan = _plan(workspace, "resume")
     assert plan.kind == "resume" and plan.spent_calls == 2 and plan.short
+    assert plan.recommended == plan.expected + plan.headroom
     assert {s.name: s.calls for s in plan.steps}["file review"] == 1
-    monkeypatch.setenv("SILENTBLUE_MAX_CALLS", str(plan.recommended))
-    _, report = _scan(workspace, Model(), resume=True)
+    text = "\n".join(result.outcome)
+    assert "Stopped in file review with 8 of 12 files read" in text and "2 of 2 allowed" in text
+    assert f"--resume --max-calls {plan.recommended}" in "\n".join(result.outcome_cli)
+    model = Model()
+    _, report = _scan(workspace, model, resume=True, max_calls=plan.recommended)
     assert not report.coverage.unread and report.coverage.miss == "finished"
     assert report.verification_summary.status == "completed"
+    assert report.metrics.model_calls == 2 + model.calls
+
+
+@pytest.mark.parametrize("verify", ["auto", "off"])
+def test_one_call_at_a_time_repeats_nothing(workspace, monkeypatch, verify):
+    monkeypatch.setenv("SILENTBLUE_VERIFY", verify)
+    _repo(workspace, count=6, gaps=2)
+    (workspace["repo"] / "long.py").write_text("".join(f"value_{i} = {i}\n" for i in range(1200)), encoding="utf-8")
+    whole = Model()
+    _scan(workspace, whole, fresh=True)
+    model = Model()
+    _scan(workspace, model, fresh=True, max_calls=1)
+    for _ in range(whole.calls + 2):
+        if not saved_progress(repo=workspace["repo"], state_dir=workspace["state"]):
+            break
+        _scan(workspace, model, resume=True, max_calls=1)
+    assert not saved_progress(repo=workspace["repo"], state_dir=workspace["state"])
+    assert model.calls == whole.calls
+
+
+def test_a_decided_cluster_is_not_asked_again(workspace):
+    from silentblue.models import AppConfig
+    from silentblue.runtime import StageContext
+    from silentblue.verify import verify_findings, verify_workload
+
+    _repo(workspace, count=6, gaps=6)
+    rows = [_gap(2, role="product").model_copy(update={"file": f"mod{i:02}.py", "case_id": f"sb1_{i:032x}"}) for i in range(6)]
+    cfg = AppConfig(profile="assess", verify="on")
+    cfg.model.max_calls, cfg.budgets.workers = 3, 1
+    assert verify_workload(workspace["repo"], rows)[0] == 1
+    rows, summary = verify_findings(workspace["repo"], rows, StageContext(cfg, Model()))
+    assert summary.status == "partial" and verify_workload(workspace["repo"], rows) == (0, 4, 0)
+    cfg.model.max_calls = 40
+    model = Model()
+    rows, summary = verify_findings(workspace["repo"], rows, StageContext(cfg, model))
+    assert model.calls == 4 and all(f.verification for f in rows)
+
+
+def test_resume_without_a_saved_run_spends_nothing(workspace):
+    _repo(workspace, count=1)
+    model = Model()
+    result = run_scan(repo=workspace["repo"], state_dir=workspace["state"], manifest_dir=workspace["manifests"],
+                      profile="assess", client=model, resume=True)
+    assert result.exit_code == 2 and "nothing to resume" in result.message and model.calls == 0
+    assert "Continue" not in _session(workspace, model, ["/scan resume"])
 
 
 def test_resume_reopens_a_stopped_miss_pass(workspace, monkeypatch):
@@ -174,10 +223,14 @@ def test_declined_budget_is_kept_and_the_rest_is_offered_later(workspace, monkey
     model = Model()
     text = _session(workspace, model, ["/scan assess", "no", "yes", "no"])
     assert "Keeping the current budget." in text and model.calls == 2
-    assert "The call budget ran out." in text and "Budget for resume" in text
+    assert "The budget ran out and progress is saved." in text and "Budget for resume" in text
     assert os.environ["SILENTBLUE_MAX_CALLS"] == "2"
-    text = _session(workspace, model, ["/scan resume", "yes", "yes"])
-    assert "Budget for resume" in text and model.calls > 2
+    text = _session(workspace, model, ["/status", "/scan assess", "no", "no", "/scan resume 3", "yes", "no"])
+    assert "unfinished assess" in text and "Continuing here discards it." in text
+    assert model.calls == 5
+    text = _session(workspace, model, ["/scan resume", "yes"])
+    assert "Budget for resume" in text and model.calls > 5
+    assert os.environ["SILENTBLUE_MAX_CALLS"] == "2"
 
 
 def test_offer_after_a_run_can_be_accepted_or_skipped(workspace, monkeypatch):
@@ -186,8 +239,8 @@ def test_offer_after_a_run_can_be_accepted_or_skipped(workspace, monkeypatch):
     model = Model()
     text = _session(workspace, model, ["/scan assess", "no", "yes", "/status"])
     assert "Cancelled." not in text and model.calls == 2
-    _session(workspace, model, ["/scan assess", "no", "yes", "yes", "yes"])
-    assert model.calls > 4 and int(os.environ["SILENTBLUE_MAX_CALLS"]) > 2
+    text = _session(workspace, model, ["/scan assess", "no", "yes", "1", "yes"])
+    assert "Continuing with up to 1 more calls." in text and model.calls > 5
 
 
 def test_pinned_workers_and_larger_budgets_are_kept(workspace):
@@ -209,6 +262,47 @@ def test_history_refines_the_plan(workspace):
     assert _plan(workspace).workers == 4
     _, text = estimate_repo(repo=workspace["repo"], profile="assess", state_dir=workspace["state"])
     assert "assumed_output_tokens_per_call: 700" in text
+
+
+def _big_plan(**kw):
+    base = dict(kind="assess", steps=(Step("file review", 25_000, 100),), provider="p", model="m",
+                verify_provider="p", verify_model="m", output_per_call=10, verify_output_per_call=10,
+                current_calls=10_000, current_workers=4, workers=4)
+    return BudgetPlan(**{**base, **kw})
+
+
+def test_budgets_above_ten_thousand_calls(workspace, monkeypatch):
+    from silentblue.errors import UsageError
+    from silentblue.models import AppConfig, ModelConfig
+    from silentblue.runner import _apply_budget_env
+
+    plan = _big_plan(kind="resume", spent_calls=10_000)
+    assert plan.short and plan.recommended == 25_000
+    assert "SILENTBLUE_MAX_COST_USD" in "\n".join(plan.lines())
+    assert ModelConfig(max_calls=35_000).max_calls == 35_000
+    monkeypatch.setenv("SILENTBLUE_MAX_CALLS", "35000")
+    assert _apply_budget_env(AppConfig()).model.max_calls == 35_000
+    for key, bad in (("SILENTBLUE_MAX_CALLS", "0"), ("SILENTBLUE_WORKERS", "99"), ("SILENTBLUE_MAX_COST_USD", "nan")):
+        with monkeypatch.context() as m:
+            m.setenv(key, bad)
+            with pytest.raises(UsageError, match=key):
+                _apply_budget_env(AppConfig())
+    _repo(workspace, count=1)
+    _session(workspace, Model(), ["/budget max_calls 20000"])
+    assert os.environ["SILENTBLUE_MAX_CALLS"] == "20000"
+
+
+def test_cost_ceiling_is_named_when_it_stops_a_run(workspace, monkeypatch):
+    _repo(workspace)
+    monkeypatch.setenv("SILENTBLUE_MAX_COST_USD", "0.001")
+    result, report = _scan(workspace, Model())
+    assert report.coverage.unread
+    text = "\n".join(result.outcome)
+    assert "cost ceiling ($0.001)" in text and "/scan resume continues" in text
+    assert "will stop the run early" in "\n".join(_plan(workspace, "resume").lines())
+    model = Model()
+    _scan(workspace, model, resume=True)
+    assert model.calls == 1
 
 
 def test_recommended_budget_covers_every_access_candidate():

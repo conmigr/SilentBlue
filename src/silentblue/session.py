@@ -43,6 +43,7 @@ from silentblue.runner import (
     plan_budget,
     resolve_state_dir,
     run_scan,
+    saved_progress,
 )
 from silentblue.skillload import catalog, get_skill
 from silentblue.style import paint
@@ -104,6 +105,7 @@ class Session:
         self._recommended_budget = None
         self._offer: tuple[str, int, int] | None = None
         self._offer_unasked = False
+        self._run_calls: int | None = None  # allowance chosen for the next invocation only
         self._declined: set[tuple[int, int]] = set()
         self._workers_pinned = False
         self._stop = threading.Event()
@@ -150,6 +152,9 @@ class Session:
         else:
             reused = True
         self._print_start_guide(reused_report=reused)
+        paused = self._paused()
+        if paused:
+            self.writer(f"Unfinished assess run: {paused}. /scan resume continues it.")
         self._print_budget_advice(offer_apply=True)
         while True:
             if self.human:
@@ -162,7 +167,7 @@ class Session:
                 return 0
             if line is None:
                 return 0
-            if self.pending == "budget-offer" and self._offer_unasked and line.strip().startswith("/"):
+            if self.pending in {"budget-offer", "continue-offer"} and self._offer_unasked and line.strip().startswith("/"):
                 # The offer opened while the prompt was idle; a command moves on.
                 self.pending, self._offer, self._offer_unasked = None, None, False
             if self.pending:
@@ -316,6 +321,13 @@ class Session:
         if command.startswith("/model assume "):
             self._assume(command.split(None, 2)[2])
             return
+        chosen: int | None = None
+        head, _, tail = command.rpartition(" ")
+        if head in {"/scan resume", "/verify"} and tail.isdigit():
+            command, chosen = head, int(tail)
+            if chosen < 1:
+                self.writer("The number of calls must be 1 or more.")
+                return
         if command in {
             "/scan",
             "/scan fresh",
@@ -361,10 +373,10 @@ class Session:
             self._ask_osv("scan-assess-osv-fresh", assess=True)
             return
         if command == "/scan resume":
-            self._confirm_run("scan-resume", "resume")
+            self._confirm_run("scan-resume", "resume", calls=chosen)
             return
         if command == "/verify":
-            self._confirm_run("verify", "verify")
+            self._confirm_run("verify", "verify", calls=chosen)
             return
         if command == "/deploy":
             self.pending = "deploy"
@@ -378,6 +390,21 @@ class Session:
     def _answer(self, line: str) -> None:
         pending = self.pending
         self.pending = None
+        if pending == "continue-offer" and self._offer is not None:
+            following, calls, workers = self._offer
+            unasked, self._offer_unasked, self._offer = self._offer_unasked, False, None
+            number = line.replace(",", "")
+            if number.isascii() and number.isdigit() and int(number) > 0:
+                calls = int(number)
+            elif line not in {"yes", "y"}:
+                again = "/scan resume" if following == "scan-resume" else "/verify"
+                self.writer(f"Progress is saved. {again} continues later." if unasked else "Cancelled.")
+                return
+            self._run_calls = calls
+            if workers:
+                os.environ["SILENTBLUE_WORKERS"] = str(workers)
+            self.writer(f"Continuing with up to {calls:,} more calls.")
+            pending, line = following, "yes"
         if pending == "budget-offer" and self._offer is not None:
             following, calls, workers = self._offer
             unasked, self._offer_unasked = self._offer_unasked, False
@@ -398,6 +425,7 @@ class Session:
             self._ask("Continue? yes/no")
             return
         if line not in {"yes", "y"}:
+            self._run_calls = None
             if pending == "budget-apply" and self._recommended_budget is not None:
                 advice = self._recommended_budget
                 self._declined.add((max(advice.assess_calls, advice.verify_calls), advice.workers))
@@ -585,6 +613,7 @@ class Session:
                 profile=profile,
                 resume=resume,
                 fresh=fresh,
+                max_calls=self._take_calls(),
                 osv=osv,
                 retain_advisories=retain_advisories,
                 on_usage=lambda reply, provider, model, failure="": self.ledger.add(
@@ -943,6 +972,10 @@ class Session:
                 last = str(snap.get("last_failure") or "")
                 self.writer(f"failed calls  {failed}" + (f"  (last: {last})" if last else ""))
                 self.writer("  Failed units are retried by /scan resume. /stop ends the run early.")
+        else:
+            paused = self._paused()
+            if paused:
+                self.writer(f"unfinished assess  {paused}. /scan resume continues it.")
         self.writer(f"repo  {root}")
         self.writer(f"findings  {self._findings_breakdown()}")
         advisories = "off" if self.report is None else self.report.advisories
@@ -1131,7 +1164,26 @@ class Session:
             return tuple(pin(p) for p in plan) if isinstance(plan, tuple) else pin(plan)
         return plan
 
-    def _confirm_run(self, following: str, kind: str, *, fresh: bool = False, preview: str = "") -> None:
+    def _take_calls(self) -> int | None:
+        calls, self._run_calls = self._run_calls, None
+        return calls
+
+    def _paused(self) -> str:
+        try:
+            return saved_progress(repo=self.repo, state_dir=self.resolved_state, cwd=Path.cwd())
+        except Exception:
+            return ""
+
+    def _ask_continue(self, following: str, plan, *, unasked: bool = False) -> None:
+        workers = plan.workers if plan.workers != plan.current_workers else 0
+        self._offer = (following, plan.recommended, workers)
+        self._offer_unasked = unasked
+        self.pending = "continue-offer"
+        extra = f" and {workers} workers" if workers else ""
+        self._ask(f"Continue with up to {plan.recommended:,} more calls{extra}? yes/no, or type a number of calls")
+
+    def _confirm_run(self, following: str, kind: str, *, fresh: bool = False, preview: str = "",
+                     calls: int | None = None) -> None:
         """Measure this command's work, offer a fitting budget, then ask to start."""
 
         if self.human:
@@ -1141,6 +1193,8 @@ class Session:
             plan = self._plan(kind, fresh)
         except SilentBlueError as exc:
             self._error(exc)
+            if kind == "resume":
+                return
         except Exception as exc:  # the run itself reports what is wrong
             self.writer(f"Could not measure the budget: {exc}")
         if plan is not None:
@@ -1150,6 +1204,26 @@ class Session:
                 self.writer(f"  Review list: {plan.review_note}")
         if preview:
             self.writer(preview)
+        if kind == "assess" and not fresh:
+            paused = self._paused()
+            if paused:
+                self.writer(f"  An unfinished assess run is saved: {paused}.")
+                self.writer("  Continuing here discards it. Answer no and type /scan resume to keep that work.")
+        if calls is not None:
+            if plan is not None:
+                from silentblue.budget import _usd
+
+                est = plan.estimate(calls)
+                self.writer(f"  With {calls:,} calls: about {est.calls:,} used, estimated cost {_usd(est)}.")
+                if calls < plan.recommended:
+                    self.writer(f"  Finishing needs about {plan.recommended:,}, so this will likely stop early again.")
+            self._run_calls = calls
+            self.pending = following
+            self._ask("Continue? yes/no")
+            return
+        if kind == "resume" and plan is not None and plan.recommended:
+            self._ask_continue(following, plan)
+            return
         if plan is not None and plan.changes:
             offer = (plan.offered_calls, plan.workers)
             if offer not in self._declined and (plan.recommended, plan.workers) not in self._declined:
@@ -1176,21 +1250,18 @@ class Session:
             plan = self._plan(kind)
         except Exception:
             return
-        if not plan.short:
+        if not plan.recommended:
             return
         self._recommended_budget = None
         following, command = ("scan-resume", "/scan resume") if kind == "resume" else ("verify", "/verify")
         self.writer("")
-        self.writer("The call budget ran out. This is what finishing needs:")
+        self.writer("The budget ran out and progress is saved. This is what finishing needs:")
         for line in plan.lines():
             self.writer(line)
         if self.pending is None:
-            self._offer = (following, plan.offered_calls, plan.workers)
-            self._offer_unasked = True
-            self.pending = "budget-offer"
-            self._ask(f"Use max_calls={plan.offered_calls} and workers={plan.workers} for this session? yes/no")
+            self._ask_continue(following, plan, unasked=True)
         else:
-            self.writer(f"Type {command} to approve this budget and continue.")
+            self.writer(f"Type {command} to continue.")
 
     def _print_start_guide(self, *, reused_report: bool) -> None:
         count = len(self.report.findings) if self.report is not None else 0
@@ -1269,8 +1340,8 @@ class Session:
             except ValueError:
                 self.writer("Usage: /budget max_calls <number>")
                 return
-            if value < 1 or value > 10_000:
-                self.writer("max_calls must be between 1 and 10000.")
+            if value < 1:
+                self.writer("max_calls must be 1 or more.")
                 return
             os.environ["SILENTBLUE_MAX_CALLS"] = str(value)
             self.writer(f"SILENTBLUE_MAX_CALLS={value} for this session. /budget save to persist.")
@@ -1401,6 +1472,7 @@ class Session:
                 state_dir=self.resolved_state,
                 output_dir=self.output_dir,
                 cwd=Path.cwd(),
+                max_calls=self._take_calls(),
                 on_status=on_status,
                 on_progress=on_progress,
                 on_usage=lambda reply, provider, model, failure="": self.ledger.add(

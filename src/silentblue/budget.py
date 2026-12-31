@@ -28,7 +28,7 @@ from silentblue.cost import (
 )
 from silentblue.models import AppConfig, FinalReport, Finding, RunState, ScopeResult
 
-MAX_CALLS = 10_000
+_LARGE_RUN = 10_000  # above this, point out the optional dollar ceiling
 _CHARS_PER_TOKEN = 3.6  # numbered source lines tokenize denser than prose
 _LINE_NUMBER_GROWTH = 1.1
 # New model findings per reviewed file until a run here has measured it.
@@ -65,10 +65,10 @@ class BudgetPlan:
     current_workers: int
     workers: int
     headroom: int = 0
-    spent_calls: int = 0  # calls a resumed run already made
+    spent_calls: int = 0  # calls earlier invocations made; shown only, each resume has its own allowance
+    progress: str = ""
     separate_verify: bool = False
     access_candidates: int = 0
-    access_done: int = 0
     access_share: float = 0.25
     access_later: int = 0
     access_tokens: int = 0
@@ -86,8 +86,7 @@ class BudgetPlan:
     def access_calls(self, ceiling: int) -> int:
         from silentblue.access_review import reserved_calls
 
-        allowed = reserved_calls(self.access_candidates, ceiling, self.access_share, self.access_later)
-        return max(0, allowed - self.access_done)
+        return reserved_calls(self.access_candidates, ceiling, self.access_share, self.access_later)
 
     def _calls(self, verify: bool | None = None) -> int:
         return sum(s.calls for s in self.steps if verify is None or s.verify == verify)
@@ -103,21 +102,20 @@ class BudgetPlan:
         from silentblue.access_review import reserved_calls
 
         if self.separate_verify:
-            need, verify_need = self.spent_calls + self._calls(False), self._calls(True)
+            need, verify_need = self._calls(False), self._calls(True)
         else:
-            need, verify_need = self.spent_calls + self._calls(), 0
+            need, verify_need = self._calls(), 0
         if self.access_candidates:
             need = max(need, 2)
             if self.access_share >= 0.25:
-                need = max(need + self.access_candidates - self.access_done, self.access_candidates + self.access_later)
+                need = max(need + self.access_candidates, self.access_candidates + self.access_later)
             else:
-                allowed = reserved_calls(self.access_candidates, need + self.headroom, self.access_share)
-                need += max(0, allowed - self.access_done)
+                need += reserved_calls(self.access_candidates, need + self.headroom, self.access_share)
         if self._calls() or self.access_calls(need + self.headroom):
             need += self.headroom
         else:
             need = 0
-        return min(MAX_CALLS, max(need, verify_need + self.headroom if verify_need else 0))
+        return max(need, verify_need + self.headroom if verify_need else 0)
 
     @property
     def short(self) -> bool:
@@ -135,7 +133,7 @@ class BudgetPlan:
     def _fit(self, ceiling: int) -> list[Step]:
         """Steps in run order, cut where the ceiling stops them."""
 
-        room = max(0, ceiling - self.spent_calls)
+        room = max(0, ceiling)
         v_room = ceiling
         steps = list(self.steps)
         access = self.access_calls(ceiling)
@@ -202,11 +200,12 @@ class BudgetPlan:
     def lines(self) -> list[str]:
         title = {"assess": "assess", "resume": "resume", "verify": "verify"}[self.kind]
         out = [f"Budget for {title}"]
-        if self.kind != "verify":
+        if self.kind == "resume":
+            out.append(f"  {self.progress or 'Saved progress found'}; {self.spent_calls:,} calls already used.")
+            out.append("  Finished work is kept. The calls below are new calls for this resume.")
+        elif self.kind != "verify":
             out.append(f"  {self.review_files:,} files to review in {self.units:,} units")
         rows: list[tuple[str, int, bool]] = []
-        if self.spent_calls:
-            rows.append(("already used", self.spent_calls, False))
         access = self.access_calls(self.recommended)
         if access:
             rows.append(("access review", access, False))
@@ -220,19 +219,23 @@ class BudgetPlan:
             return out
         if self.basis:
             out.append(f"  ~ assumed from {self.basis}")
-        full = self.estimate(self.offered_calls)
-        out.append(f"  max_calls  {self.current_calls:,} now -> {self.offered_calls:,} recommended")
+        resume = self.kind == "resume"
+        full = self.estimate(self.recommended if resume else self.offered_calls)
+        if resume:
+            out.append(f"  calls to finish  about {self.recommended:,} more")
+        else:
+            out.append(f"  max_calls  {self.current_calls:,} now -> {self.offered_calls:,} recommended")
         out.append(f"  workers    {self.current_workers} now -> {self.workers} recommended")
         out.append(f"  estimated cost  {_usd(full)} for about {full.calls:,} calls on {self.provider}/{self.model}")
-        if self.short:
+        if self.short and not resume:
             now = self.estimate()
             out.append(f"  At the current {self.current_calls:,} calls this run stops early ({_usd(now)}).")
         if self.separate_verify:
             out.append(f"  Verification on {self.verify_provider}/{self.verify_model} has its own max_calls allowance.")
         if self.cost_cap is not None and full.cost_usd is not None and full.cost_usd > self.cost_cap:
             out.append(f"  SILENTBLUE_MAX_COST_USD={self.cost_cap:g} is below this estimate and will stop the run early.")
-        if self._calls() + self.spent_calls > MAX_CALLS:
-            out.append(f"  This work needs more than the {MAX_CALLS:,}-call limit, so one run cannot finish it.")
+        elif self.cost_cap is None and self.recommended > _LARGE_RUN:
+            out.append("  This is a large run. SILENTBLUE_MAX_COST_USD can cap what it spends.")
         out += [f"  {note}" for note in self.notes]
         return out
 
@@ -475,13 +478,17 @@ def plan_assess(
         paths[i : i + per_unit] for i in range(0, len(paths), per_unit)]
     pending = units
     d6_open = bool(paths)
+    begun: list[int] = []  # rounds already read in units cut short
+    progress = ""
     if resume is not None:
+        from silentblue.outcome import stopped_at
+
+        progress = stopped_at(resume)
         done = set(resume.reviewed_units) - set(retryable_units(resume))
         pending = [u.paths for u in resume.units if u.unit_id not in done]
+        begun = [resume.review_rounds.get(u.unit_id, 0) for u in resume.units if u.unit_id not in done]
         if resume_stage in {"d6", "d7", "d8"}:
             d6_open = resume_stage == "d6" and "stopped" in {resume.refute_status, resume.miss_status}
-        if resume_stage == "d8" and previous is not None:
-            ranked = list(previous.findings)  # keep verdicts the first pass recorded
 
     def excerpt(path: str) -> float:
         return min(sizes.get(path, 0), b.max_excerpt_bytes) * _LINE_NUMBER_GROWTH + len(path) + 6
@@ -508,21 +515,22 @@ def plan_assess(
     system = _prompt_chars("assess-system", root)
     review_frame = system + _prompt_chars("assess-review", root) + card + 600
     sections = sections_of(pending)
-    all_sections = sections if pending is units else sections_of(units)
+    later_sections = sections
+    unread_units = [u for i, u in enumerate(pending) if not (begun and begun[i])]
+    sections = max(0, sections - sum(max(0, n - 1) for n in begun))
 
     result = analyze(root, list(sizes), config.scope)
     candidates = _candidates(result, paths) if paths and b.access_review_share > 0 else []
-    if resume is not None and resume_stage in {"d5", "d6", "d7", "d8"}:
-        candidates = []
+    if resume is not None:
+        candidates = [] if resume_stage in {"d5", "d6", "d7", "d8"} else [c for c in candidates if c.key not in resume.access_reviews]
     access_tokens = 0
     if candidates:
         probe = candidates[:5]
         body = sum(len(path_packet(result, c, _PACKET_BYTES)[0]) for c in probe) / len(probe)
         access_tokens = int(_tokens(_prompt_chars("assess-access", root) + card + body) * scale)
-    access_done = len(resume.access_reviews) if resume is not None else 0
 
     steps = [
-        Step("file review", len(pending), int(_tokens(review_frame + avg(pending)) * scale)),
+        Step("file review", len(unread_units), int(_tokens(review_frame + avg(unread_units)) * scale)),
         Step("long files", sections, int(_tokens(review_frame + b.max_excerpt_bytes * _LINE_NUMBER_GROWTH) * scale)),
     ]
     headroom = math.ceil((len(pending) + sections) * _RETRY_RATE) if pending else 0
@@ -535,17 +543,20 @@ def plan_assess(
         from silentblue.roles import path_role
 
         unread = sum(1 for u in pending for p in u if path_role(p) == "product")
-        new = math.ceil(unread * rate) + math.ceil(max(0, len(candidates) - access_done) * _NEW_PER_ACCESS)
+        new = math.ceil(unread * rate) + math.ceil(len(candidates) * _NEW_PER_ACCESS)
         if state is None and any(f.origin == "assessment" and f.rule_id not in MODEL_ACCESS_RULES for f in raw):
             new = new // 4  # most of what the model would find is carried over
 
     verifying = config.verify in {"auto", "on"} and bool(paths)
     if d6_open:
-        clean = miss_paths(root, scope, paths, raw, config.scope)
+        seen = set(resume.miss_done) if resume is not None else set()
+        judged = set(resume.refute_done) if resume is not None else set()
+        clean = [p for p in miss_paths(root, scope, paths, raw, config.scope) if p not in seen]
         chunks = [clean[i : i + per_unit] for i in range(0, len(clean), per_unit)]
         if not verifying:
             refute_tokens = int(_tokens(system + _prompt_chars("assess-refute", root) + 200) * scale)
-            steps.append(Step("refute", sum(1 for f in raw if _refutable(f)), refute_tokens))
+            steps.append(Step("refute", sum(1 for f in raw if _refutable(f) and f"{f.file}|{f.line}|{f.rule_id}" not in judged),
+                              refute_tokens))
         steps.append(Step("miss pass", len(chunks), int(_tokens(system + _prompt_chars("assess-miss", root) + avg(chunks)) * scale)))
         if not verifying:
             steps.append(Step("refute new findings", new, refute_tokens, assumed=True))
@@ -567,10 +578,10 @@ def plan_assess(
         workers=_workers(parallel, cap, b.workers),
         headroom=headroom,
         spent_calls=resume.model_calls if resume is not None else 0,
+        progress=progress,
         access_candidates=len(candidates),
-        access_done=access_done,
         access_share=b.access_review_share,
-        access_later=later_calls(len(units), all_sections),
+        access_later=later_calls(len(pending), later_sections),
         access_tokens=access_tokens,
         source_files=source_files,
         review_files=len(paths),
