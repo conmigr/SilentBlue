@@ -58,7 +58,7 @@ def test_a_document_closes_the_call_and_keeps_a_live_secret(tmp_path):
         "\n".join(
             [
                 "Turn verification off with verify=False.",
-                'api_key = "AKIAIOSFODNN7EXAMPLE"',
+                'api_key = "AKIAIOSFODNN7REAL12X"',
             ]
         ),
     )
@@ -130,7 +130,7 @@ def test_a_live_secret_stays_and_a_fixture_closes(tmp_path):
         "\n".join(
             [
                 'password = "smoke-test"',
-                'api_key = "AKIAIOSFODNN7EXAMPLE"',
+                'api_key = "AKIAIOSFODNN7REAL12X"',
                 "",
             ]
         ),
@@ -181,14 +181,16 @@ def test_secret_placeholder_is_skipped(tmp_path):
     findings = _scan(
         tmp_path,
         "app.py",
-        'password = "changeme"\npassword = "s3cret-value"\n',
+        'password = "changeme"\npassword = "s3cret-value"\npassword = "your-password"\n',
     )
-    assert len(findings) == 1
-    assert findings[0].rule_id == "hardcoded-secret"
-    assert findings[0].line == 2
-    assert "s3cret-value" not in findings[0].snippet
-    assert findings[0].remediation
-    assert findings[0].control_family == "secrets"
+    rules = {(finding.rule_id, finding.line) for finding in findings}
+    assert ("default-credential", 1) in rules
+    assert ("hardcoded-secret", 2) in rules
+    assert not any(finding.line == 3 for finding in findings)
+    secret = next(finding for finding in findings if finding.rule_id == "hardcoded-secret")
+    assert "s3cret-value" not in secret.snippet
+    assert secret.remediation
+    assert secret.control_family == "secrets"
 
 
 def test_shell_eval_tls_and_cors(tmp_path):
@@ -256,7 +258,7 @@ def test_instructional_and_quoted_secrets_close_while_live_stays(tmp_path):
                 'password = "warning: password must be set before login"',
                 'example = \'password = "not-live-value-here"\'',
                 'password = "s3cret-value"',
-                'api_key = "AKIAIOSFODNN7EXAMPLE"',
+                'api_key = "AKIAIOSFODNN7REAL12X"',
                 "if password:",
                 "    print(password)",
                 "",
@@ -264,10 +266,104 @@ def test_instructional_and_quoted_secrets_close_while_live_stays(tmp_path):
         ),
     )
     secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    default_lines = sorted(item.line for item in findings if item.rule_id == "default-credential")
     assert secret_lines == [4, 5]
+    assert default_lines == [1]
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "mentioned" in reasons
+
+
+def test_example_marked_keys_are_not_secrets(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "keys.py",
+        "\n".join(
+            [
+                'api_key = "AKIAIOSFODNN7EXAMPLE"',
+                'api_key = "sk-ExampleKeyValue123456"',
+                'api_key = "AIzaSyExampleKeyValue1234567890"',
+                'api_key = "abcdEXAMPLE1234efgh"',
+                'api_key = "AKIAIOSFODNN7REAL12X"',
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    assert secret_lines == [5]
     reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
     assert "fixture" in reasons
-    assert "mentioned" in reasons
+
+
+def test_cost_and_usage_token_fields_are_not_secrets(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "model_prices.yaml",
+        "\n".join(
+            [
+                'output_cost_per_reasoning_token: "reasoning_tokens"',
+                'output_cost_per_token: "output_tokens"',
+                'input_cost_per_token: "input_tokens"',
+                '"output_cost_per_reasoning_token": "reasoning_tokens"',
+                'ACCESS_TOKEN = "ya29.a0AfH6SMBrealSecretValue"',
+                'api_key = "s3cret-value-here"',
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    assert secret_lines == [5, 6]
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "fixture" in reasons
+
+
+def test_masked_and_hidden_values_are_not_secrets(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "masked.py",
+        "\n".join(
+            [
+                'api_key = " *** Hidden ***"',
+                'api_key = "*** Hidden ***"',
+                'api_key = "***Hidden***"',
+                'api_key = "[Hidden]"',
+                'api_key = "***MASKED***"',
+                'password = " *** Hidden ***"',
+                '"api_key": " *** Hidden ***"',
+                'api_key: " *** Hidden ***"',
+                'API_KEY = "REDACTED"',
+                'api_key = "s3cret-value-here"',
+                'ACCESS_TOKEN = "ya29.a0AfH6SMBrealSecretValue"',
+                'password = "admin"',
+                'password = "changeme"',
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    default_lines = sorted(item.line for item in findings if item.rule_id == "default-credential")
+    assert secret_lines == [10, 11]
+    assert default_lines == [12, 13]
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "fixture" in reasons
+
+
+def test_oauth_protocol_labels_are_not_secrets(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "OAuthConstants.java",
+        "\n".join(
+            [
+                'GRANT_REFRESH_TOKEN = "refresh_token"',
+                'REFRESH_TOKEN = "refresh_token"',
+                'ACCESS_TOKEN = "access_token"',
+                'AUTH_TOKEN = "authorization_code"',
+                'GRANT_TYPE = "client_credentials"',
+                'REFRESH_TOKEN = "ya29.a0AfH6SMBrealSecretValue"',
+                'api_key = "s3cret-value-here"',
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    assert secret_lines == [6, 7]
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "fixture" in reasons
 
 
 def test_compare_and_proto_ignore_harness_noise(tmp_path):

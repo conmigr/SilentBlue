@@ -46,7 +46,7 @@ D5 reports control gaps. The repair text describes the control to put in place.
 
 | Rule | Family | What it records |
 | --- | --- | --- |
-| `hardcoded-secret` | secrets | A credential a real service would accept. Live key shapes stay, including in tests and docs. Fixture and instructional values (`changeme`, `Default_Password`, CLI warning prose, quoted examples) close at detect time; non-live assignments can also be evidence-gated closed by the assess critic. A variable named `password` with no secret literal is not a finding. |
+| `hardcoded-secret` | secrets | A credential a real service would accept. Live key shapes stay, including in tests and docs, unless the value contains `Example`. Fixture and instructional values (CLI warning prose, quoted examples, stand-in API keys, masked values such as `*** Hidden ***`) close at detect time; non-live assignments can also be evidence-gated closed by the assess critic. OAuth and token-protocol names such as `refresh_token` and `client_credentials` are labels, not credentials. Cost, rate, count, and limit fields whose names contain `token`, and values that are usage field names such as `reasoning_tokens`, are not credentials. A password set to a well-known default is `default-credential`, including `changeme` and `Default_Password`. A variable named `password` with no secret literal is not a finding. |
 | `sql-unparameterized` | injection | A database execute or query builds the statement from caller-controlled text. A bound parameter, a fixed clause, a non-database `query`, and a repeated clause are one closed row or one finding. When the line does not show the source of the value, the verdict is `inconclusive`. |
 | `shell-command` | injection | A shell is given an assembled command, or `os.system` is called with one. |
 | `shell-enabled` | injection | A process call sets `shell=True` on a command that is not assembled on that line. |
@@ -74,7 +74,7 @@ D5 reports control gaps. The repair text describes the control to put in place.
 | `csrf-disabled` | access-control | CSRF protection is turned off. |
 | `request-body-expanded` | access-control | A create or update takes the request body. |
 | `rate-limit-disabled` | resource-limits | A limiter is exempted or its maximum is zero. |
-| `default-credential` | secrets | A password is a well-known default. |
+| `default-credential` | secrets | A password field is set to a well-known default such as `admin`, `changeme`, `Default_Password`, or `password`. Names such as `password`, `db_password`, and `DEFAULT_PASSWORD` count, in source, JSON, and YAML. Stand-in values such as `your-password` stay closed. |
 | `security-header-disabled` | configuration | A host allow-list is `*`, or a security header or secure-cookie flag is turned off. |
 | `logging-disabled` | logging | A call disables the logger. |
 | `dependency-unpinned` | supply-chain | An active manifest declaration has no version, `*`, `latest`, or a lower bound and no ceiling. Backup or unreferenced requirement files close as `inactive_manifest`. A range with an upper bound, including `^`, `~`, and `~=`, is closed. A lockfile in the same directory that names the package suppresses the finding. |

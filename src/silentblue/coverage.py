@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 from silentblue.catalog import rule_context
+from silentblue.evidence import default_password_assignment, password_assignment_pattern
 from silentblue.manifests import is_inactive_manifest, is_requirement_candidate
 from silentblue.models import Finding
 from silentblue.redact import redact
@@ -75,13 +76,7 @@ _RATE_OFF = re.compile(
     r"(?i)RATELIMIT_ENABLED\s*=\s*False|@limiter\.exempt|"
     r"rateLimit\(\s*\{[^)\n]*max\s*:\s*0|Throttle\s*[:=]\s*false"
 )
-_DEFAULT = re.compile(
-    r"""(?ix)
-    \b(?:password|passwd)\b
-    \s*[:=]\s*
-    (['\"])(admin|root|guest|letmein|welcome|qwerty|passw0rd|postgres|toor)\1
-    """
-)
+_DEFAULT = password_assignment_pattern()
 _HOSTS = re.compile(r"""(?i)ALLOWED_HOSTS\s*=\s*\[\s*['\"]\*['\"]""")
 _HEADER_OFF = re.compile(
     r"(?i)contentSecurityPolicy\s*:\s*false|frameguard\s*:\s*false|hsts\s*:\s*false|"
@@ -241,7 +236,7 @@ def extra_findings(path: str, number: int, line: str) -> list[Finding]:
         hits.append(_hit(path, number, line, "request-body-expanded", "access-control", "medium", "Request body copied into a model", "A create or update takes the request body instead of a named field list.", _MASS_REPAIR, 0.7))
     if _RATE_OFF.search(line):
         hits.append(_hit(path, number, line, "rate-limit-disabled", "resource-limits", "medium", "Request limit turned off", "A limiter is exempted or its maximum is zero.", _RATE_REPAIR, 0.8))
-    if _DEFAULT.search(line):
+    if default_password_assignment(line):
         hits.append(_hit(path, number, line, "default-credential", "secrets", "high", "Default password in source", "A password is set to a well-known default.", _DEFAULT_REPAIR, 0.9))
     if _HOSTS.search(line) or _HEADER_OFF.search(line):
         hits.append(_hit(path, number, line, "security-header-disabled", "configuration", "medium", "Browser or host control turned off", "A host allow-list, security header, or secure-cookie setting is disabled.", _HEADER_REPAIR, 0.8))
