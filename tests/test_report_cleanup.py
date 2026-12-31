@@ -53,6 +53,12 @@ def test_placeholder_integration_keys_are_not_secrets(tmp_path):
     assert fixture_secret("your-novita-api-key")
     assert fixture_secret(" *** Hidden ***")
     assert placeholder_credential('api_key = " *** Hidden ***"')
+    assert fixture_secret("AKIA12REDACTED34ABCD")
+    assert placeholder_credential('api_key = "AKIA12REDACTED34ABCD"')
+    assert fixture_secret("[Redacted]")
+    assert fixture_secret("[Filtered]")
+    assert placeholder_credential('api_key = "[Redacted]"')
+    assert placeholder_credential('api_key = "[Filtered]"')
     assert path_role("docs/integrations/example-ai.mdx") == "docs"
 
 
@@ -75,6 +81,45 @@ def test_model_placeholder_secret_is_dropped(tmp_path):
         },
     )
     assert finding is None
+
+
+def test_model_redacted_standin_is_dropped_and_real_secret_stays(tmp_path):
+    path = tmp_path / "app.py"
+    path.write_text('api_key = "[Redacted]"\napi_key = "s3cret-value-here"\n', encoding="utf-8")
+    unit = WorkUnit(unit_id="u1", control_family="secrets", title="secrets", paths=["app.py"])
+    dropped = _observation_to_finding(
+        tmp_path,
+        unit,
+        {
+            "file": "app.py",
+            "line": 1,
+            "category": "secrets",
+            "title": "Hardcoded API key",
+            "impact": "A key is written in source.",
+            "recommendation": "Load the key from the environment.",
+            "severity": "high",
+            "confidence": 0.8,
+        },
+    )
+    kept = _observation_to_finding(
+        tmp_path,
+        unit,
+        {
+            "file": "app.py",
+            "line": 2,
+            "category": "secrets",
+            "title": "Hardcoded API key",
+            "impact": "A key is written in source.",
+            "recommendation": "Load the key from the environment.",
+            "severity": "high",
+            "confidence": 0.8,
+        },
+    )
+    assert dropped is None
+    assert kept is not None
+    assert kept.line == 2
+    assert "s3cret-value-here" not in kept.snippet
+    assert "[hidden by report]" in kept.snippet
 
 
 def test_product_findings_start_at_one_and_group_by_severity():
@@ -205,3 +250,50 @@ def test_refresh_drops_placeholder_findings_without_model_calls(tmp_path, monkey
     assert product[0]["number"] == 1
     assert refreshed["version"] == "0.9.8"
     assert "made no model calls" in refreshed["summary"]
+
+
+def test_refresh_drops_redacted_standins_and_keeps_real_secrets(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text(
+        'api_key = "[Redacted]"\napi_key = "s3cret-value-here"\npassword = "admin"\n',
+        encoding="utf-8",
+    )
+    scans = tmp_path / "scans"
+    monkeypatch.setenv("SILENTBLUE_OUTPUT_DIR", str(scans))
+    monkeypatch.setenv("SILENTBLUE_STATE_DIR", str(tmp_path / "state"))
+    first = run_scan(repo=repo, state_dir=tmp_path / "state", output_dir=scans, cwd=tmp_path)
+    report_path = Path(first.findings_path)
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload["findings"].append(
+        {
+            "case_id": case_id_for("app.py", 1, "assessment-secrets"),
+            "number": 11,
+            "rule_id": "assessment-secrets",
+            "control_family": "secrets",
+            "severity": "high",
+            "title": "Hardcoded secret",
+            "file": "app.py",
+            "line": 1,
+            "description": "A key is written in source.",
+            "remediation": "Load the key from the environment.",
+            "snippet": 'api_key = "[Redacted]"',
+            "confidence": 0.8,
+            "origin": "assessment",
+            "category": "secrets",
+            "verdict": "confirmed",
+            "role": "product",
+        }
+    )
+    report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    run_refresh(repo=repo, state_dir=tmp_path / "state", output_dir=scans, cwd=tmp_path)
+    refreshed = json.loads(report_path.read_text(encoding="utf-8"))
+    rules = {(item["rule_id"], item["line"], item.get("origin")) for item in refreshed["findings"]}
+    assert ("hardcoded-secret", 1, "detector") not in rules
+    assert ("assessment-secrets", 1, "assessment") not in rules
+    secret = next(item for item in refreshed["findings"] if item["rule_id"] == "hardcoded-secret")
+    assert secret["line"] == 2
+    assert "[Redacted]" not in secret["snippet"]
+    assert "[REDACTED]" not in secret["snippet"]
+    assert "[hidden by report]" in secret["snippet"]
+    assert any(item["rule_id"] == "default-credential" and item["line"] == 3 for item in refreshed["findings"])

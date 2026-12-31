@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 
-REDACTED = "[REDACTED]"
+REDACTED = "[hidden by report]"
 
 _ASSIGNMENT = re.compile(
     r"(?ix)"

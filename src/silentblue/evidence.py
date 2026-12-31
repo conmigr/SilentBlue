@@ -58,7 +58,13 @@ _FIXTURE = re.compile(
     r"|^<.*>$"
     r"|^\$\{.*\}$"
     r"|^\{\{.*\}\}$"
-    r"|(?:x{4,}|\*{4,})",
+    r"|(?:x{4,}|\*{4,})"
+    r"|^(?:filtered|concealed|classified|confidential|undefined|unknown|missing|"
+    r"unavailable|n/?a|insert[_-]?here|replace[_-]?with[_-]?your[_-].+)$"
+    r"|^(?:please[_-]?)?(?:insert|put|add|enter|replace|fill|set|paste|copy)"
+    r"[_-]?(?:with[_-]?)?(?:your[_-]?)?(?:api[_-]?)?(?:key|token|secret|password|passwd|credential)s?"
+    r"(?:[_-]?here)?$"
+    r"|^(?:your[_-]?)?(?:api[_-]?)?(?:key|token|secret|password|passwd)[_-]?here$",
     re.IGNORECASE,
 )
 _CREDENTIAL_LINE = re.compile(
@@ -74,6 +80,7 @@ _UNQUOTED_STANDIN = re.compile(
     r"(?i)(?<![\"'\w])(?:your[-_][\w.-]+|<your[-_][^>\s]+>|\$\{[^}]+\}|\{\{[^}]+\}\})(?![\"'\w])"
 )
 _EXAMPLE_MARK = re.compile(r"(?i)example")
+_REDACTED_MARK = re.compile(r"(?i)redacted")
 _USAGE_LABEL = re.compile(
     r"(?i)^(?:(?:prompt|completion|input|output|reasoning|cached|cache_read|cache_creation|total|max|num)_?tokens?|tokens?)$"
 )
@@ -127,12 +134,17 @@ _PASSWORD_STANDIN = re.compile(
     r"password[_-]?here|not[-_]?set|empty|dummy|sample|example)$"
 )
 _MASK_GLYPH = re.compile(r"[\s\*•●·∙◦▪▫#_.=\[\](){}<>\-]+")
+_WRAP_EDGE = re.compile(r"^[\s\*•●·∙◦▪▫#_.=\[\](){}<>\"'`:\-]+|[\s\*•●·∙◦▪▫#_.=\[\](){}<>\"'`:\-]+$")
+_DUMMY_BODY = re.compile(r"(?i)(?:x{4,}|\*{4,})")
 _CONCEAL_WORD = re.compile(
-    r"(?i)^(?:hidden|masked|redacted|concealed|omitted|withheld|censored|sanitized|removed|stripped)$"
+    r"(?i)^(?:hidden|masked|redacted|filtered|placeholder|concealed|omitted|withheld|"
+    r"censored|sanitized|removed|stripped|classified|confidential|secret|password|passwd|"
+    r"token|credential|credentials|undefined|unknown|missing|unavailable)$"
 )
 _WRAPPED_CONCEAL = re.compile(
     r"(?i)^[\s\*•●·∙◦▪▫#_.=\[\](){}<>\-]*"
-    r"(?:hidden|masked|redacted|concealed|omitted|withheld|censored|sanitized|removed|stripped)"
+    r"(?:hidden|masked|redacted|filtered|placeholder|concealed|omitted|withheld|"
+    r"censored|sanitized|removed|stripped|classified|confidential)"
     r"[\s\*•●·∙◦▪▫#_.=\[\](){}<>\-]*$"
 )
 _DOC_EXT = {".md", ".markdown", ".mdx", ".mdown", ".rst", ".txt", ".adoc"}
@@ -198,7 +210,10 @@ def fixture_secret(value: str) -> bool:
     """True when an assigned secret is a fixture rather than a live credential."""
 
     text = value.strip()
-    if example_specimen(text):
+    if specimen_mark(text) or dummy_secret(text):
+        return True
+    core = unwrap_secret(text)
+    if core and core != text and fixture_secret(core):
         return True
     if usage_label(text):
         return True
@@ -206,7 +221,7 @@ def fixture_secret(value: str) -> bool:
         return True
     if _LIVE_SECRET.search(text):
         return False
-    if _FIXTURE.search(text):
+    if _FIXTURE.search(text) or _FIXTURE.search(core):
         return True
     if protocol_label(text):
         return True
@@ -254,13 +269,34 @@ def metric_token_name(line: str) -> bool:
     return bool(line) and _METRIC_TOKEN_NAME.search(line) is not None
 
 
+def unwrap_secret(value: str) -> str:
+    """Strip wrapping punctuation and mask glyphs so [Redacted] and Redacted match."""
+
+    text = value.strip()
+    previous = None
+    while text and text != previous:
+        previous = text
+        text = _WRAP_EDGE.sub("", text).strip()
+    return text
+
+
+def dummy_secret(value: str) -> bool:
+    """True when the value is a repeated mask such as xxxx or ****."""
+
+    text = value.strip()
+    return bool(text) and _DUMMY_BODY.search(text) is not None
+
+
 def masked_secret(value: str) -> bool:
     """True when the assigned value is a hidden, masked, or redacted stand-in."""
 
     text = value.strip()
-    if not text or _LIVE_SECRET.search(text):
+    if not text or (_LIVE_SECRET.search(text) and not dummy_secret(text) and not specimen_mark(text)):
         return False
     if _WRAPPED_CONCEAL.fullmatch(text) or _CONCEAL_WORD.fullmatch(text):
+        return True
+    core = unwrap_secret(text)
+    if core and (_CONCEAL_WORD.fullmatch(core) or _WRAPPED_CONCEAL.fullmatch(core)):
         return True
     remainder = _MASK_GLYPH.sub("", text)
     if not remainder:
@@ -281,7 +317,7 @@ def default_password_value(value: str) -> bool:
     """True when the assigned value is a well-known default password."""
 
     text = value.strip().strip("'\"")
-    if not text or example_specimen(text) or _PASSWORD_STANDIN.fullmatch(text):
+    if not text or specimen_mark(text) or _PASSWORD_STANDIN.fullmatch(text):
         return False
     return _DEFAULT_PASSWORD_VALUE.fullmatch(text) is not None
 
@@ -305,6 +341,19 @@ def example_specimen(value: str) -> bool:
 
     text = value.strip()
     return bool(text) and _EXAMPLE_MARK.search(text) is not None
+
+
+def redacted_specimen(value: str) -> bool:
+    """True when a credential value is marked as redacted, including in the middle."""
+
+    text = value.strip()
+    return bool(text) and _REDACTED_MARK.search(text) is not None
+
+
+def specimen_mark(value: str) -> bool:
+    """True when a credential value is marked as an example or as redacted."""
+
+    return example_specimen(value) or redacted_specimen(value)
 
 
 def protocol_label(value: str) -> bool:
@@ -338,7 +387,8 @@ def live_secret(line: str) -> bool:
     match = _LIVE_SECRET.search(line)
     if match is None:
         return False
-    return not example_specimen(match.group(0))
+    token = match.group(0)
+    return not specimen_mark(token) and not dummy_secret(token)
 
 
 def caller_controlled(line: str) -> bool:

@@ -293,6 +293,29 @@ def test_example_marked_keys_are_not_secrets(tmp_path):
     assert "fixture" in reasons
 
 
+def test_redacted_marked_keys_are_not_secrets(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "keys.py",
+        "\n".join(
+            [
+                'api_key = "AKIA12REDACTED34ABCD"',
+                'api_key = "AKIAIOSFODNNREDACTED"',
+                'api_key = "sk-REDACTEDKeyValue123456"',
+                'api_key = "abcdREDACTED1234efgh"',
+                'api_key = "AIzaSyRedactedKeyValue123456789"',
+                '"api_key": "AKIA12REDACTED34ABCD"',
+                'api_key = "AKIAIOSFODNN7REAL12X"',
+                'api_key = "s3cret-value-here"',
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    assert secret_lines == [7, 8]
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "fixture" in reasons
+
+
 def test_cost_and_usage_token_fields_are_not_secrets(tmp_path):
     findings, dropped = _scan_both(
         tmp_path,
@@ -340,6 +363,39 @@ def test_masked_and_hidden_values_are_not_secrets(tmp_path):
     default_lines = sorted(item.line for item in findings if item.rule_id == "default-credential")
     assert secret_lines == [10, 11]
     assert default_lines == [12, 13]
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "fixture" in reasons
+
+
+def test_common_standin_words_and_wrappers_are_not_secrets(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "standin.py",
+        "\n".join(
+            [
+                'api_key = "[Redacted]"',
+                'api_key = "[REDACTED]"',
+                'api_key = "(Redacted)"',
+                'api_key = "[Filtered]"',
+                'api_key = "[FILTERED]"',
+                'api_key = "[Placeholder]"',
+                'api_key = "[Secret]"',
+                'api_key = "INSERT_KEY_HERE"',
+                'api_key = "PUT_YOUR_KEY_HERE"',
+                'api_key = "ADD_YOUR_TOKEN_HERE"',
+                'api_key = "ghp_xxxxxxxxxxxxxxxxxxxx"',
+                'api_key = "AKIAXXXXXXXXXXXXXXXX"',
+                'api_key = "AKIAIOSFODNN7REAL12X"',
+                'api_key = "s3cret-value-here"',
+                'password = "admin"',
+                'password = "changeme"',
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    default_lines = sorted(item.line for item in findings if item.rule_id == "default-credential")
+    assert secret_lines == [13, 14]
+    assert default_lines == [15, 16]
     reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
     assert "fixture" in reasons
 
