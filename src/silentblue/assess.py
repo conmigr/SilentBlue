@@ -20,6 +20,7 @@ from silentblue.evidence import (
     literal_masks,
     live_secret,
     placeholder_credential,
+    protocol_label,
     quote_only,
     sql_clusters,
 )
@@ -779,7 +780,9 @@ def _agrees(repo: Path, finding: Finding, reason: str, span: str) -> bool:
     if reason == "document":
         return is_document(finding.file) and finding.rule_id != "hardcoded-secret"
     if reason == "fixture":
-        return finding.rule_id == "hardcoded-secret" and not live_secret(raw) and fixture_secret(span)
+        return finding.rule_id == "hardcoded-secret" and not live_secret(raw) and (
+            fixture_secret(span) or protocol_label(span)
+        )
     if reason == "instructional":
         return (
             finding.rule_id == "hardcoded-secret"

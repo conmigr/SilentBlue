@@ -17,11 +17,13 @@ from silentblue.c_memory import mention_patterns as c_memory_mentions
 from silentblue.coverage import extra_findings
 from silentblue.coverage import mention_patterns as coverage_mentions
 from silentblue.evidence import (
+    default_password_assignment,
     fixture_secret,
     instructional_secret,
     is_document,
     literal_masks,
     live_secret,
+    metric_token_name,
     placeholder_credential,
     quote_only,
     sql_clusters,
@@ -636,7 +638,16 @@ def item_size(grouped: list[ScopedFile]) -> bool:
 def _secret_finding(path: str, number: int, line: str) -> Finding | DroppedFinding | None:
     if live_secret(line):
         return _secret_hit(path, number, line)
+    if default_password_assignment(line):
+        return None
     assigned = _ASSIGNED_SECRET.search(line)
+    if metric_token_name(line):
+        return DroppedFinding(
+            rule_id="hardcoded-secret",
+            file=path,
+            line=number,
+            reason="fixture",
+        )
     if assigned is None:
         if placeholder_credential(line):
             return DroppedFinding(

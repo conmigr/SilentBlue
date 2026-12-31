@@ -51,6 +51,8 @@ def test_placeholder_integration_keys_are_not_secrets(tmp_path):
     assert placeholder_credential("api_key = your-api-key")
     assert placeholder_credential("export OPENAI_API_KEY=<your-api-key>")
     assert fixture_secret("your-novita-api-key")
+    assert fixture_secret(" *** Hidden ***")
+    assert placeholder_credential('api_key = " *** Hidden ***"')
     assert path_role("docs/integrations/example-ai.mdx") == "docs"
 
 

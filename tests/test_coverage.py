@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from silentblue.detectors import detect
+from silentblue.evidence import default_password_assignment, placeholder_credential
 from silentblue.models import ScopedFile, ScopeResult
 
 
@@ -82,6 +83,68 @@ def test_expanded_controls_record_the_line(tmp_path):
         "logging-disabled",
         "piped-download",
     }
+
+
+def test_default_passwords_stay_open(tmp_path):
+    source = "\n".join(
+        [
+            'password = "admin"',
+            'password = "changeme"',
+            'password = "Default_Password"',
+            'password = "password"',
+            'db_password = "postgres"',
+            'DEFAULT_PASSWORD = "admin"',
+            '"password": "admin"',
+            'password: "changeme"',
+            "password: admin",
+            'password = "your-password"',
+            'password = "<password>"',
+            'password = "s3cret-value"',
+            'api_key = "changeme"',
+            'output_cost_per_reasoning_token: "reasoning_tokens"',
+        ]
+    )
+    path = tmp_path / "app.py"
+    path.write_text(source, encoding="utf-8")
+    scope = ScopeResult(files=[ScopedFile(path="app.py", size=path.stat().st_size, language="python")])
+    findings, _dropped = detect(tmp_path, scope)
+    defaults = sorted(item.line for item in findings if item.rule_id == "default-credential")
+    secrets = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    assert defaults == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert secrets == [12]
+    assert not any(item.line in {10, 11, 13, 14} for item in findings)
+    assert default_password_assignment('password = "changeme"')
+    assert not placeholder_credential('password = "changeme"')
+    assert not placeholder_credential('password = "Default_Password"')
+    assert placeholder_credential('password = "your-password"')
+
+
+def test_default_passwords_in_config_files(tmp_path):
+    yaml_path = tmp_path / "config.yaml"
+    yaml_path.write_text(
+        'password: "admin"\ndefault_password: "changeme"\ndb_password: "postgres"\npassword: "your-password"\n',
+        encoding="utf-8",
+    )
+    json_path = tmp_path / "settings.json"
+    json_path.write_text(
+        '{\n  "password": "admin",\n  "db_password": "changeme",\n  "password": "your-password"\n}\n',
+        encoding="utf-8",
+    )
+    scope = ScopeResult(
+        files=[
+            ScopedFile(path="config.yaml", size=yaml_path.stat().st_size, language="yaml"),
+            ScopedFile(path="settings.json", size=json_path.stat().st_size, language="json"),
+        ]
+    )
+    findings, _dropped = detect(tmp_path, scope)
+    found = {(item.file, item.line, item.rule_id) for item in findings}
+    assert ("config.yaml", 1, "default-credential") in found
+    assert ("config.yaml", 2, "default-credential") in found
+    assert ("config.yaml", 3, "default-credential") in found
+    assert ("settings.json", 2, "default-credential") in found
+    assert ("settings.json", 3, "default-credential") in found
+    assert not any(item.file == "config.yaml" and item.line == 4 for item in findings)
+    assert not any(item.file == "settings.json" and item.line == 4 for item in findings)
 
 
 def test_manifest_and_workflow_lines(tmp_path):

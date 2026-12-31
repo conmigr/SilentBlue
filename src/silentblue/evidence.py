@@ -73,10 +73,67 @@ _CREDENTIAL_NAME = re.compile(
 _UNQUOTED_STANDIN = re.compile(
     r"(?i)(?<![\"'\w])(?:your[-_][\w.-]+|<your[-_][^>\s]+>|\$\{[^}]+\}|\{\{[^}]+\}\})(?![\"'\w])"
 )
+_EXAMPLE_MARK = re.compile(r"(?i)example")
+_USAGE_LABEL = re.compile(
+    r"(?i)^(?:(?:prompt|completion|input|output|reasoning|cached|cache_read|cache_creation|total|max|num)_?tokens?|tokens?)$"
+)
+_METRIC_TOKEN_NAME = re.compile(
+    r"(?i)(?:^|[\s\"'])("
+    r"[\w.-]*(?:cost|price|rate|count|usage|limit|quota|budget)[\w.-]*tokens?[\w.-]*|"
+    r"[\w.-]*tokens?[\w.-]*(?:cost|price|rate|count|usage|limit|quota|budget)|"
+    r"(?:max|min|num|number|total|prompt|completion|input|output|reasoning|cached)[_-]?tokens?"
+    r")\s*[\"']?\s*[:=]"
+)
+_PROTOCOL_LABEL = re.compile(
+    r"(?i)^(?:"
+    r"refresh[_-]?token|access[_-]?token|id[_-]?token|auth[_-]?token|"
+    r"authorization[_-]?code|client[_-]?credentials|client[_-]?secret|client[_-]?id|"
+    r"grant[_-]?type|token[_-]?type|bearer|device[_-]?code|"
+    r"urn:ietf:params:oauth:[a-z0-9:._/-]+"
+    r")$"
+)
 _INSTRUCTIONAL = re.compile(
     r"\b(?:warning|must\s+be|is\s+required|required|enter\s+your|set\s+the|"
     r"please\s+enter|should\s+be|cannot|can't|do\s+not|don't)\b",
     re.IGNORECASE,
+)
+_PASSWORD_ASSIGN = re.compile(
+    r"""(?ix)
+    (?:^|[^A-Za-z0-9_.-])
+    ["']?
+    (?P<name>[A-Za-z_][\w.-]*(?:password|passwd)|password|passwd)
+    ["']?
+    \s*[:=]\s*
+    (?:
+        (?P<quote>['"])(?P<quoted>[^'"]*)(?P=quote)
+        |
+        (?P<bare>[^\s,;#'"]+)
+    )
+    """
+)
+_DEFAULT_PASSWORD_VALUE = re.compile(
+    r"(?i)^(?:"
+    r"admin|administrator|root|guest|user|test|password|passwd|pass|default|"
+    r"changeme!?|welcome(?:1|123)?|letmein|qwerty(?:123)?|secret|toor|"
+    r"postgres|mysql|oracle|sa|"
+    r"admin123|password123|passw0rd|p@ssw0rd|p@ssword|password1|"
+    r"default[_-]?pass(?:word|wd)?|"
+    r"1234|12345|123456|1234567|12345678|123456789|1234567890|"
+    r"111111|000000|abc123|iloveyou|monkey|dragon|master"
+    r")$"
+)
+_PASSWORD_STANDIN = re.compile(
+    r"(?i)^(?:your[-_].+|<.+>|\$\{.+\}|\{\{.+\}\}|placeholder|replace[_-]?me|"
+    r"password[_-]?here|not[-_]?set|empty|dummy|sample|example)$"
+)
+_MASK_GLYPH = re.compile(r"[\s\*•●·∙◦▪▫#_.=\[\](){}<>\-]+")
+_CONCEAL_WORD = re.compile(
+    r"(?i)^(?:hidden|masked|redacted|concealed|omitted|withheld|censored|sanitized|removed|stripped)$"
+)
+_WRAPPED_CONCEAL = re.compile(
+    r"(?i)^[\s\*•●·∙◦▪▫#_.=\[\](){}<>\-]*"
+    r"(?:hidden|masked|redacted|concealed|omitted|withheld|censored|sanitized|removed|stripped)"
+    r"[\s\*•●·∙◦▪▫#_.=\[\](){}<>\-]*$"
 )
 _DOC_EXT = {".md", ".markdown", ".mdx", ".mdown", ".rst", ".txt", ".adoc"}
 
@@ -141,9 +198,17 @@ def fixture_secret(value: str) -> bool:
     """True when an assigned secret is a fixture rather than a live credential."""
 
     text = value.strip()
+    if example_specimen(text):
+        return True
+    if usage_label(text):
+        return True
+    if masked_secret(text):
+        return True
     if _LIVE_SECRET.search(text):
         return False
     if _FIXTURE.search(text):
+        return True
+    if protocol_label(text):
         return True
     if instructional_secret(text):
         return True
@@ -155,7 +220,13 @@ def fixture_secret(value: str) -> bool:
 def placeholder_credential(line: str) -> bool:
     """True when a credential assignment on this line is only a stand-in value."""
 
-    if not line or live_secret(line) or _CREDENTIAL_LINE.search(line) is None:
+    if not line or live_secret(line):
+        return False
+    if default_password_assignment(line):
+        return False
+    if metric_token_name(line):
+        return True
+    if _CREDENTIAL_LINE.search(line) is None:
         return False
     values = [match.group(2).strip() for match in _QUOTED_VALUE.finditer(line)]
     checked = [
@@ -166,6 +237,83 @@ def placeholder_credential(line: str) -> bool:
     if checked:
         return all(fixture_secret(value) or instructional_secret(value) for value in checked)
     return _UNQUOTED_STANDIN.search(line) is not None
+
+
+def usage_label(value: str) -> bool:
+    """True when the assigned value is a token-count field name, not a credential."""
+
+    text = value.strip()
+    if not text or _LIVE_SECRET.search(text):
+        return False
+    return _USAGE_LABEL.fullmatch(text) is not None
+
+
+def metric_token_name(line: str) -> bool:
+    """True when the line assigns a cost, rate, count, or limit field named with token."""
+
+    return bool(line) and _METRIC_TOKEN_NAME.search(line) is not None
+
+
+def masked_secret(value: str) -> bool:
+    """True when the assigned value is a hidden, masked, or redacted stand-in."""
+
+    text = value.strip()
+    if not text or _LIVE_SECRET.search(text):
+        return False
+    if _WRAPPED_CONCEAL.fullmatch(text) or _CONCEAL_WORD.fullmatch(text):
+        return True
+    remainder = _MASK_GLYPH.sub("", text)
+    if not remainder:
+        return len(text) >= 3
+    if _CONCEAL_WORD.fullmatch(remainder):
+        return True
+    mask_count = sum(1 for char in text if char in "*•●·∙◦▪▫#")
+    return len(text) >= 8 and mask_count * 2 >= len(text)
+
+
+def password_assignment_pattern() -> re.Pattern[str]:
+    """Assignment pattern for a password or passwd field."""
+
+    return _PASSWORD_ASSIGN
+
+
+def default_password_value(value: str) -> bool:
+    """True when the assigned value is a well-known default password."""
+
+    text = value.strip().strip("'\"")
+    if not text or example_specimen(text) or _PASSWORD_STANDIN.fullmatch(text):
+        return False
+    return _DEFAULT_PASSWORD_VALUE.fullmatch(text) is not None
+
+
+def default_password_assignment(line: str) -> bool:
+    """True when a password field is set to a well-known default."""
+
+    if not line:
+        return False
+    match = _PASSWORD_ASSIGN.search(line)
+    if match is None:
+        return False
+    value = match.group("quoted")
+    if value is None:
+        value = match.group("bare") or ""
+    return default_password_value(value)
+
+
+def example_specimen(value: str) -> bool:
+    """True when a credential value is marked as an example, including in the middle."""
+
+    text = value.strip()
+    return bool(text) and _EXAMPLE_MARK.search(text) is not None
+
+
+def protocol_label(value: str) -> bool:
+    """True when the assigned value is an OAuth or token-protocol name, not a credential."""
+
+    text = value.strip()
+    if not text or _LIVE_SECRET.search(text):
+        return False
+    return _PROTOCOL_LABEL.fullmatch(text) is not None
 
 
 def instructional_secret(value: str) -> bool:
@@ -187,7 +335,10 @@ def instructional_secret(value: str) -> bool:
 def live_secret(line: str) -> bool:
     """True when the line contains a credential a real service would accept."""
 
-    return _LIVE_SECRET.search(line) is not None
+    match = _LIVE_SECRET.search(line)
+    if match is None:
+        return False
+    return not example_specimen(match.group(0))
 
 
 def caller_controlled(line: str) -> bool:
