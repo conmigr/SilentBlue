@@ -400,6 +400,32 @@ def test_common_standin_words_and_wrappers_are_not_secrets(tmp_path):
     assert "fixture" in reasons
 
 
+def test_secret_store_references_are_not_secrets_or_urls(tmp_path):
+    findings, dropped = _scan_both(
+        tmp_path,
+        "hooks.py",
+        "\n".join(
+            [
+                'SLACK_WEBHOOK_TOKEN = "secrets.action_monitoring_slack"',
+                'api_key = "secrets.action_monitoring_slack"',
+                'webhook_url = "secrets.action_monitoring_slack"',
+                'webhook_url = "${{ secrets.action_monitoring_slack }}"',
+                "webhook-url: ${{ secrets.action_monitoring_slack }}",
+                'api_key = "s3cret-value-here"',
+                'password = "admin"',
+                'api_key = secrets.token_urlsafe(32)',
+            ]
+        ),
+    )
+    secret_lines = sorted(item.line for item in findings if item.rule_id == "hardcoded-secret")
+    default_lines = sorted(item.line for item in findings if item.rule_id == "default-credential")
+    assert secret_lines == [6]
+    assert default_lines == [7]
+    assert 8 not in secret_lines
+    reasons = {item.reason for item in dropped if item.rule_id == "hardcoded-secret"}
+    assert "fixture" in reasons
+
+
 def test_oauth_protocol_labels_are_not_secrets(tmp_path):
     findings, dropped = _scan_both(
         tmp_path,

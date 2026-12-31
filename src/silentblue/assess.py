@@ -1125,7 +1125,7 @@ def _normalize_observation(item: dict) -> dict | None:
 
 
 _SECRET_OBSERVATION = re.compile(
-    r"(?i)secret|api[_ -]?key|apikey|credential|hardcoded|password|token"
+    r"(?i)secret|api[_ -]?key|apikey|credential|hardcoded|password|token|webhook|url|endpoint"
 )
 
 

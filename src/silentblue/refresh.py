@@ -22,7 +22,19 @@ from silentblue.runner import _require_repo, resolve_state_dir
 from silentblue.scope import collect_scope
 from silentblue.workspace import report_dir_for
 
-_SECRET_WORDS = ("secret", "api key", "api_key", "apikey", "credential", "password", "token", "hardcoded")
+_SECRET_WORDS = (
+    "secret",
+    "api key",
+    "api_key",
+    "apikey",
+    "credential",
+    "password",
+    "token",
+    "hardcoded",
+    "webhook",
+    "url",
+    "endpoint",
+)
 
 
 def run_refresh(

@@ -122,6 +122,44 @@ def test_model_redacted_standin_is_dropped_and_real_secret_stays(tmp_path):
     assert "[hidden by report]" in kept.snippet
 
 
+def test_model_webhook_url_secret_reference_is_dropped(tmp_path):
+    path = tmp_path / "ci.yml"
+    path.write_text(
+        "webhook_url: secrets.action_monitoring_slack\n"
+        "webhook-url: ${{ secrets.action_monitoring_slack }}\n"
+        "webhook_url: https://hooks.example.invalid/services/T000/B000/livevalue\n",
+        encoding="utf-8",
+    )
+    unit = WorkUnit(unit_id="u1", control_family="secrets", title="secrets", paths=["ci.yml"])
+
+    def observe(line: int):
+        return _observation_to_finding(
+            tmp_path,
+            unit,
+            {
+                "file": "ci.yml",
+                "line": line,
+                "category": "secrets",
+                "title": "Webhook URL",
+                "impact": "A webhook URL is written in the workflow.",
+                "recommendation": "Load the webhook from the secret store.",
+                "severity": "high",
+                "confidence": 0.8,
+            },
+        )
+
+    assert observe(1) is None
+    assert observe(2) is None
+    kept = observe(3)
+    assert kept is not None
+    assert kept.line == 3
+    assert placeholder_credential("webhook_url: secrets.action_monitoring_slack")
+    assert placeholder_credential("webhook-url: ${{ secrets.action_monitoring_slack }}")
+    assert not placeholder_credential(
+        "webhook_url: https://hooks.example.invalid/services/T000/B000/livevalue"
+    )
+
+
 def test_product_findings_start_at_one_and_group_by_severity():
     docs = Finding(
         case_id=case_id_for("guide.md", 1, "hardcoded-secret"),
@@ -297,3 +335,68 @@ def test_refresh_drops_redacted_standins_and_keeps_real_secrets(tmp_path, monkey
     assert "[REDACTED]" not in secret["snippet"]
     assert "[hidden by report]" in secret["snippet"]
     assert any(item["rule_id"] == "default-credential" and item["line"] == 3 for item in refreshed["findings"])
+
+
+def test_refresh_drops_webhook_url_secret_references(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "ci.yml").write_text(
+        "webhook-url: ${{ secrets.action_monitoring_slack }}\n"
+        + "\n" * 10
+        + "webhook_url: https://hooks.example.invalid/services/T000/B000/livevalue\n"
+        + 'api_key = "s3cret-value-here"\n',
+        encoding="utf-8",
+    )
+    scans = tmp_path / "scans"
+    monkeypatch.setenv("SILENTBLUE_OUTPUT_DIR", str(scans))
+    monkeypatch.setenv("SILENTBLUE_STATE_DIR", str(tmp_path / "state"))
+    first = run_scan(repo=repo, state_dir=tmp_path / "state", output_dir=scans, cwd=tmp_path)
+    report_path = Path(first.findings_path)
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload["findings"].extend(
+        [
+            {
+                "case_id": case_id_for("ci.yml", 1, "assessment-secrets"),
+                "number": 11,
+                "rule_id": "assessment-secrets",
+                "control_family": "secrets",
+                "severity": "high",
+                "title": "Webhook URL",
+                "file": "ci.yml",
+                "line": 1,
+                "description": "A webhook URL is written in the workflow.",
+                "remediation": "Load the webhook from the secret store.",
+                "snippet": "webhook-url: ${{ secrets.action_monitoring_slack }}",
+                "confidence": 0.8,
+                "origin": "assessment",
+                "category": "secrets",
+                "verdict": "confirmed",
+                "role": "product",
+            },
+            {
+                "case_id": case_id_for("ci.yml", 12, "assessment-secrets"),
+                "number": 12,
+                "rule_id": "assessment-secrets",
+                "control_family": "secrets",
+                "severity": "high",
+                "title": "Webhook URL",
+                "file": "ci.yml",
+                "line": 12,
+                "description": "A webhook URL is written in the workflow.",
+                "remediation": "Load the webhook from the secret store.",
+                "snippet": "webhook_url: https://hooks.example.invalid/services/T000/B000/livevalue",
+                "confidence": 0.8,
+                "origin": "assessment",
+                "category": "secrets",
+                "verdict": "confirmed",
+                "role": "product",
+            },
+        ]
+    )
+    report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    run_refresh(repo=repo, state_dir=tmp_path / "state", output_dir=scans, cwd=tmp_path)
+    refreshed = json.loads(report_path.read_text(encoding="utf-8"))
+    titles_and_lines = {(item["title"], item["line"]) for item in refreshed["findings"]}
+    assert ("Webhook URL", 1) not in titles_and_lines
+    assert ("Webhook URL", 12) in titles_and_lines
+    assert any(item["rule_id"] == "hardcoded-secret" and item["line"] == 13 for item in refreshed["findings"])
