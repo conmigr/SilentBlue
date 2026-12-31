@@ -36,6 +36,7 @@ from silentblue.models import FinalReport, Finding
 from silentblue.reading import display_id, display_prefix
 from silentblue.report import finding_lines
 from silentblue.scope import collect_scope
+from silentblue.refresh import run_refresh
 from silentblue.runner import (
     _model_client,
     _prepare_model,
@@ -339,6 +340,7 @@ class Session:
             "/scan assess osv fresh",
             "/scan resume",
             "/verify",
+            "/refresh",
             "/clean",
             "/model draft assess",
             "/deploy",
@@ -377,6 +379,9 @@ class Session:
             return
         if command == "/verify":
             self._confirm_run("verify", "verify", calls=chosen)
+            return
+        if command == "/refresh":
+            self._refresh()
             return
         if command == "/deploy":
             self.pending = "deploy"
@@ -510,6 +515,27 @@ class Session:
             daemon=True,
         )
         self._thread.start()
+
+    def _refresh(self) -> None:
+        if self.human:
+            self.writer(working("refresh"))
+        result = run_refresh(
+            repo=self.repo,
+            state_dir=self.resolved_state,
+            output_dir=self.output_dir,
+            cwd=Path.cwd(),
+        )
+        self.writer(result.message)
+        if result.findings_path:
+            self.findings_path = Path(result.findings_path)
+            self.writer(f"report  {result.findings_path}")
+            self._load_report()
+        self.writer("model_calls  0")
+        self.writer("actual_cost_usd  0.0000")
+        if result.exit_code:
+            self.writer(f"exit: {result.exit_code}")
+        if self.human:
+            self._finish(done("report refreshed"))
 
     def _clean(self) -> None:
         try:
@@ -1317,6 +1343,11 @@ class Session:
             self.findings_path = None
             return False
         self.writer(f"report  {path}")
+        if self.report.version and self.report.version != __version__:
+            self.writer(
+                f"This report was written by {self.report.version}. "
+                "/refresh applies the current checks and rewrites it with no model calls."
+            )
         if self.human:
             self._finish(done("opened existing report"))
         return True

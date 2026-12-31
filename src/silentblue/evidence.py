@@ -51,17 +51,34 @@ _LIVE_SECRET = re.compile(
 _FIXTURE = re.compile(
     r"(?:^|[-_\s])(?:test|fake|dummy|example|smoke|placeholder|sample|not-?a-?real)(?:[-_\s]|$)"
     r"|smoke[-_\s]?test"
-    r"|^(?:test|fake|dummy|example|smoke|password|secret|changeme|changeme!)$"
+    r"|^(?:test|fake|dummy|example|smoke|password|secret|changeme|changeme!|anything)$"
     r"|^(?:default[_-]?pass(?:word|wd)?|your[_-]?pass(?:word|wd)?(?:[_-]?here)?|"
-    r"replace[_-]?me|password[_-]?here)$",
+    r"replace[_-]?me|password[_-]?here)$"
+    r"|^your[-_].+"
+    r"|^<.*>$"
+    r"|^\$\{.*\}$"
+    r"|^\{\{.*\}\}$"
+    r"|(?:x{4,}|\*{4,})",
     re.IGNORECASE,
+)
+_CREDENTIAL_LINE = re.compile(
+    r"(?i)api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|access[_-]?token|"
+    r"auth[_-]?token|password|passwd|\bsecret\b|\btoken\b|credential"
+)
+_QUOTED_VALUE = re.compile(r"""(['"])(.*?)\1""")
+_CREDENTIAL_NAME = re.compile(
+    r"(?i)^(?:[A-Z][A-Z0-9_]*(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|TOKEN)|"
+    r"api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)$"
+)
+_UNQUOTED_STANDIN = re.compile(
+    r"(?i)(?<![\"'\w])(?:your[-_][\w.-]+|<your[-_][^>\s]+>|\$\{[^}]+\}|\{\{[^}]+\}\})(?![\"'\w])"
 )
 _INSTRUCTIONAL = re.compile(
     r"\b(?:warning|must\s+be|is\s+required|required|enter\s+your|set\s+the|"
     r"please\s+enter|should\s+be|cannot|can't|do\s+not|don't)\b",
     re.IGNORECASE,
 )
-_DOC_EXT = {".md", ".markdown", ".rst", ".txt", ".adoc"}
+_DOC_EXT = {".md", ".markdown", ".mdx", ".mdown", ".rst", ".txt", ".adoc"}
 
 
 @dataclass(frozen=True)
@@ -133,6 +150,22 @@ def fixture_secret(value: str) -> bool:
     if len(text) >= 8 and len(set(text.lower())) <= 2:
         return True
     return False
+
+
+def placeholder_credential(line: str) -> bool:
+    """True when a credential assignment on this line is only a stand-in value."""
+
+    if not line or live_secret(line) or _CREDENTIAL_LINE.search(line) is None:
+        return False
+    values = [match.group(2).strip() for match in _QUOTED_VALUE.finditer(line)]
+    checked = [
+        value
+        for value in values
+        if value and _CREDENTIAL_NAME.fullmatch(value) is None and (len(value) >= 8 or fixture_secret(value))
+    ]
+    if checked:
+        return all(fixture_secret(value) or instructional_secret(value) for value in checked)
+    return _UNQUOTED_STANDIN.search(line) is not None
 
 
 def instructional_secret(value: str) -> bool:

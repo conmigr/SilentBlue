@@ -60,6 +60,7 @@ _POSTURE_RULES = frozenset(
         "identity-from-request",
         "idor-missing-owner-check",
         "retrieval-without-owner-scope",
+        "request-reaches-code-execution",
     }
 )
 # Raised by the access review against a known request path.

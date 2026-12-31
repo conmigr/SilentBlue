@@ -12,6 +12,7 @@ from silentblue.batch import run_batch
 from silentblue.deploy import run_deploy
 from silentblue.ingest import run_ingest
 from silentblue.models import BatchResult, DeployResult, IngestResult, RemediateResult, ScanResult, ValidateResult, VerifyResult
+from silentblue.refresh import run_refresh
 from silentblue.remediate import run_remediate
 from silentblue.runner import clean_repo, estimate_repo, run_scan
 from silentblue.validate import run_validate
@@ -87,6 +88,25 @@ def verify(
         state_dir=_path(state_dir),
         output_dir=_path(output_dir),
         max_calls=max_calls,
+    )
+
+
+def refresh(
+    repo: str | Path,
+    *,
+    findings: str | Path | None = None,
+    config: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    output_dir: str | Path | None = None,
+) -> ScanResult:
+    """Rewrite an existing report with the current checks. No model calls."""
+
+    return run_refresh(
+        repo=Path(repo),
+        findings=_path(findings),
+        config_path=_path(config),
+        state_dir=_path(state_dir),
+        output_dir=_path(output_dir),
     )
 
 

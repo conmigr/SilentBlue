@@ -55,6 +55,37 @@ def distinct_case_ids(findings: list[Finding]) -> list[Finding]:
     return out
 
 
+_DISMISSED = frozenset({"false_positive_pattern", "false_positive_scope", "low_risk_hygiene"})
+
+
+def order_for_report(findings: list[Finding]) -> list[Finding]:
+    """Product gaps first, grouped by severity, then the appendix rows. Numbers start at 1."""
+
+    def key(finding: Finding) -> tuple:
+        role = finding.role or ""
+        dismissed = finding.verification is not None and finding.verification.verdict in _DISMISSED
+        if role in {"", "product"} and not dismissed:
+            group = 0
+        elif role in {"", "product"}:
+            group = 1
+        else:
+            group = 2
+        cited = 0 if finding.threat_note else 1
+        return (
+            group,
+            _SEVERITY.get(finding.severity, 9),
+            cited,
+            -finding.confidence,
+            finding.file,
+            finding.line,
+            finding.rule_id,
+            finding.advisory_id,
+        )
+
+    ordered = sorted(findings, key=key)
+    return [finding.model_copy(update={"number": index}) for index, finding in enumerate(ordered, start=1)]
+
+
 def prioritize(findings: list[Finding]) -> list[Finding]:
     """Sort by severity and confidence, then assign case ids."""
 

@@ -170,6 +170,13 @@ def render_html(report: FinalReport) -> str:
         if index_spec.get("finding_id_nowrap", True)
         else ""
     )
+    index_widths = (
+        "table.index { table-layout: fixed; }"
+        "table.index th:nth-child(2), table.index td:nth-child(2) { width: 5.5rem; white-space: nowrap; }"
+        "table.index th:nth-child(3), table.index td:nth-child(3) { width: 3.4rem; white-space: nowrap; }"
+        "table.index th:nth-child(4), table.index td:nth-child(4) { width: 14rem; }"
+        "table.index th:nth-child(5), table.index td:nth-child(5) { width: auto; }"
+    )
     body = "\n".join(_html_block(block) for block in _document(report))
     title = assessment_title(report.repo_name, partial=_partial(report))
     foot = escape(footer_line(report))
@@ -186,6 +193,7 @@ table {{ border-collapse: collapse; width: 100%; margin: 0.6rem 0 1.2rem; }}
 th, td {{ text-align: left; padding: 0.35rem 0.6rem; border-bottom: 1px solid #e7e5e4; vertical-align: top; }}
 th {{ font-weight: 700; color: {bar}; }}
 {nowrap_rule}
+{index_widths}
 .finding {{ border: 1px solid #e7e5e4; border-left: 4px solid {bar}; padding: 1rem 1.2rem; margin: 1rem 0; scroll-margin-top: 1rem; }}
 .finding h3 {{ margin: 0 0 0.6rem; }}
 .field {{ margin: 0.35rem 0; line-height: 1.45; }}
@@ -273,12 +281,12 @@ def _document(report: FinalReport) -> list[_Block]:
                 f"{len(other)} other open rows (test, specimen, docs, vendor, or generated) stay on the record in the Appendix and are not in that count.",
             )
         )
-    blocks.append(_Block("table", rows=_summary_rows(report.findings)))
+    blocks.append(_Block("table", rows=_summary_rows(active_product)))
     if report.verification_summary is not None:
         blocks.extend(_verification_blocks(report))
     blocks.append(_Block("h2", "Categories"))
     blocks.append(_Block("p", "The findings are grouped by control category in the table below."))
-    blocks.append(_Block("table", rows=_category_rows(report.findings)))
+    blocks.append(_Block("table", rows=_category_rows(active_product)))
     blocks.append(_Block("h2", "Scope"))
     blocks.extend(_Block("p", sentence) for sentence in _scope_sentences(report))
     blocks.extend(_access_blocks(report))
@@ -1335,7 +1343,15 @@ class _Pdf:
         cols = max(len(row) for row in rows)
         size = 8.0 if cols > 5 else 9.0
         id_col = rows[0][0] == "Finding #"
-        if id_col and cols > 1:
+        if id_col and cols == 5:
+            longest = max((len(row[0]) if row else 0) for row in rows)
+            id_width = max(len("Finding #"), longest) * size * 0.55 + 10
+            severity_width = 58.0
+            cvss_width = 36.0
+            rule_width = 118.0
+            title_width = max(80.0, 512 - id_width - severity_width - cvss_width - rule_width)
+            widths = [id_width, severity_width, cvss_width, rule_width, title_width]
+        elif id_col and cols > 1:
             longest = max((len(row[0]) if row else 0) for row in rows)
             id_width = max(len("Finding #"), longest) * size * 0.55 + 10
             rest = max(40.0, (512 - id_width) / (cols - 1))
@@ -1344,29 +1360,46 @@ class _Pdf:
             widths = [512 / cols] * cols
         line_h = size + 6
 
-        def emit(row: tuple[str, ...], bold: bool, y: float) -> None:
+        def cell_lines(cell: str, index: int) -> list[str]:
+            room = max(4, int(widths[index] / (size * 0.5)) - 1)
+            if id_col and index == 0:
+                return [cell]
+            if id_col and index == cols - 1:
+                wrapped = _wrap_words(cell, room) or [""]
+                return wrapped[:3]
+            if len(cell) > room:
+                return [cell[: room - 3] + "..."]
+            return [cell]
+
+        def emit(row: tuple[str, ...], bold: bool, y: float) -> int:
             font = "F2" if bold else "F1"
             color = _BLUE if bold else "0 0 0"
-            x = 50.0
-            for index in range(cols):
-                cell = row[index] if index < len(row) else ""
-                room = max(4, int(widths[index] / (size * 0.5)) - 1)
-                if not (id_col and index == 0) and len(cell) > room:
-                    cell = cell[: room - 3] + "..."
-                self.text(font, size, x, y, cell, color)
-                x += widths[index]
+            drawn = 1
+            pieces = [cell_lines(row[index] if index < len(row) else "", index) for index in range(cols)]
+            drawn = max(len(part) for part in pieces)
+            for line_index in range(drawn):
+                x = 50.0
+                for index in range(cols):
+                    part = pieces[index]
+                    cell = part[line_index] if line_index < len(part) else ""
+                    if cell:
+                        self.text(font, size, x, y - line_index * line_h, cell, color)
+                    x += widths[index]
+            return drawn
 
         header = rows[0]
         self.room(line_h)
         emit(header, True, self.y)
         self.y -= line_h
         for row in rows[1:]:
-            if self.y - line_h < 58:
+            title_lines = len(cell_lines(row[-1] if row else "", cols - 1)) if id_col else 1
+            need = line_h * title_lines
+            if self.y - need < 58:
                 self.break_page()
                 emit(header, True, self.y)
                 self.y -= line_h
-            emit(row, False, self.y)
-            self.y -= line_h
+            used = emit(row, False, self.y)
+            self.y -= line_h * used
 
     def finish(self) -> list[tuple[list[str], str]]:
         total = len(self.pages)

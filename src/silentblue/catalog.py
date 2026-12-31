@@ -449,6 +449,20 @@ RULE_CATALOG: dict[str, RuleContext] = {
         ),
         impact="A caller can read, change, or delete records that belong to other users or tenants.",
     ),
+    "request-reaches-code-execution": RuleContext(
+        description=(
+            "Caller data from an entry point reaches a sink that executes code, a shell command, "
+            "unsafe deserialized objects, or a template compiled from a string."
+        ),
+        why=(
+            "Authentication decides who may call the route. Execution decides what that caller can run. "
+            "A path name, a sandbox, or an internal network does not replace either check."
+        ),
+        impact=(
+            "An unauthenticated caller who can supply the executed value gains remote code execution. "
+            "An authenticated caller who can still supply that value can run code with the service account."
+        ),
+    ),
     "endpoint-missing-auth": RuleContext(
         description="An entry point that reaches application data has no authentication check.",
         why="Every route, callback, and socket can be called directly, so each one needs a server-side check.",

@@ -25,6 +25,7 @@ from silentblue.model import configured_model, route_status
 from silentblue.runner import clean_repo, estimate_repo, resolve_state_dir, run_scan
 from silentblue.session import run_session
 from silentblue.validate import run_validate
+from silentblue.refresh import run_refresh
 from silentblue.verify import run_verify
 
 app = typer.Typer(
@@ -238,6 +239,49 @@ def verify(
     )
     if result.outcome_cli:
         lines.extend(["", *result.outcome_cli])
+    _emit(lines, stream=stream)
+    raise typer.Exit(code=result.exit_code)
+
+
+@app.command()
+def refresh(
+    repo: Path = typer.Option(..., "--repo", exists=True, file_okay=False),
+    findings: Path | None = typer.Option(None, "--findings"),
+    config: Path | None = typer.Option(None, "--config"),
+    state_dir: Path | None = typer.Option(None, "--state-dir"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
+    report_format: str = typer.Option(
+        "json,md,sarif,html,pdf",
+        "--format",
+        help="Comma-separated list: json, md, sarif, html, pdf, yaml.",
+    ),
+) -> None:
+    """Rewrite an existing report with the current checks. No model calls."""
+
+    try:
+        selected = parse_formats(report_format)
+    except SilentBlueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=exc.exit_code) from exc
+    result = run_refresh(
+        repo=repo,
+        findings=findings,
+        config_path=config,
+        state_dir=state_dir,
+        output_dir=output_dir,
+        cwd=Path.cwd(),
+        formats=selected,
+    )
+    stream = sys.stderr if result.exit_code and result.findings_path is None else sys.stdout
+    lines = [
+        f"silentblue {__version__}",
+        result.message,
+        f"findings: {result.finding_count}",
+        "model_calls: 0",
+        "actual_cost_usd: 0.0000",
+    ]
+    if result.findings_path:
+        lines.append(f"report: {result.findings_path}")
     _emit(lines, stream=stream)
     raise typer.Exit(code=result.exit_code)
 

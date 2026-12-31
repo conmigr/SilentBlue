@@ -445,6 +445,7 @@ _BY_RULE: dict[str, tuple[float, str]] = {
     "ldap-filter-assembled": (8.8, _HIGH_CHANGE),
     "template-from-string": (8.8, _HIGH_CHANGE),
     "dynamic-eval": (8.8, _HIGH_CHANGE),
+    "request-reaches-code-execution": (8.8, _HIGH_CHANGE),
     "shell-command": (8.8, _HIGH_CHANGE),
     "unsafe-libc": (8.8, _HIGH_CHANGE),
     "buffer-overflow-risk": (8.8, _HIGH_CHANGE),

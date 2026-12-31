@@ -1,6 +1,6 @@
 # Architecture
 
-Silent Blue 0.9.7 turns a source repository into a control-gap report while leaving the target repository untouched. Generated reports, threat-model drafts, remediation cases, and run manifests live in an external per-repository workspace (`./scans/<repo>/` by default, or `--output-dir` / `SILENTBLUE_OUTPUT_DIR`). The detect profile is deterministic. The assess profile adds a model review of a file list written before the first model call. Markdown, SARIF 2.1.0, HTML, PDF, and `findings.json` are rendered from one typed `FinalReport`. YAML is the same object and is written only when requested. `remediate` and `validate` run after that report.
+Silent Blue 0.9.8 turns a source repository into a control-gap report while leaving the target repository untouched. Generated reports, threat-model drafts, remediation cases, and run manifests live in an external per-repository workspace (`./scans/<repo>/` by default, or `--output-dir` / `SILENTBLUE_OUTPUT_DIR`). The detect profile is deterministic. The assess profile adds a model review of a file list written before the first model call. Markdown, SARIF 2.1.0, HTML, PDF, and `findings.json` are rendered from one typed `FinalReport`. YAML is the same object and is written only when requested. `remediate` and `validate` run after that report.
 
 ## Stages
 
@@ -51,6 +51,7 @@ D5 reports control gaps. The repair text describes the control to put in place.
 | `shell-command` | injection | A shell is given an assembled command, or `os.system` is called with one. |
 | `shell-enabled` | injection | A process call sets `shell=True` on a command that is not assembled on that line. |
 | `dynamic-eval` | injection | `eval` or `exec` appears on a line that also references external input. |
+| `request-reaches-code-execution` | injection | Caller data from an inventoried entry point reaches `eval`, `exec`, a shell, unsafe deserialization, or a template compiled from a string, including across files and a worker that reads the same field name. No authentication on that entry point is critical, CVSS 9.8. An authenticated caller who can still supply the executed value stays high, CVSS 8.8. A missing login on a data-only route stays an access-control finding. |
 | `tls-verify-disabled` | transport | Certificate verification is turned off. |
 | `debug-enabled` | configuration | Debug mode is enabled in a configuration filename. |
 | `cors-wildcard` | access-control | A cross-origin setting allows every origin. |
