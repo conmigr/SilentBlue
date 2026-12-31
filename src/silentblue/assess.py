@@ -19,6 +19,7 @@ from silentblue.evidence import (
     is_document,
     literal_masks,
     live_secret,
+    placeholder_credential,
     quote_only,
     sql_clusters,
 )
@@ -1120,6 +1121,19 @@ def _normalize_observation(item: dict) -> dict | None:
     }
 
 
+_SECRET_OBSERVATION = re.compile(
+    r"(?i)secret|api[_ -]?key|apikey|credential|hardcoded|password|token"
+)
+
+
+def _placeholder_secret_observation(category: str, title: str, snippet: str) -> bool:
+    """A model row that cites only a stand-in credential is not a finding."""
+
+    if not placeholder_credential(snippet):
+        return False
+    return _SECRET_OBSERVATION.search(f"{category} {title}") is not None
+
+
 def _observation_to_finding(repo: Path, unit: WorkUnit, item: dict) -> Finding | None:
     relative = item["file"]
     if relative not in unit.paths:
@@ -1128,6 +1142,8 @@ def _observation_to_finding(repo: Path, unit: WorkUnit, item: dict) -> Finding |
     if snippet is None:
         return None
     category = item["category"] or "observation"
+    if _placeholder_secret_observation(category, str(item.get("title") or ""), snippet):
+        return None
     playbook = _match_playbook(category)
     family = playbook or category
     slug = re.sub(r"[^a-z0-9]+", "-", category.lower()).strip("-") or "observation"

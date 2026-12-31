@@ -25,7 +25,7 @@ from silentblue.config import load_config
 from silentblue.cost import actual_cost
 from silentblue.envfile import load_operator_env
 from silentblue.errors import SilentBlueError, UsageError
-from silentblue.evidence import live_secret
+from silentblue.evidence import live_secret, placeholder_credential
 from silentblue.model import HttpModelClient, ModelClient, configured_model, resolve_model
 from silentblue.models import (
     FinalReport,
@@ -79,7 +79,7 @@ _FUNC_DEF = re.compile(
 )
 _POC_MARKER = re.compile(r"(?i)\b(?:union\s+select|1=1\s*--|<script>alert\(|curl\s+.*evil\.|rm\s+-rf\s+/)")
 _LATENT_PRIORITY_RULES = frozenset(
-    {"shell-command", "shell-enabled", "html-parsed-from-string", "sql-unparameterized", "dynamic-eval"}
+    {"shell-command", "shell-enabled", "html-parsed-from-string", "sql-unparameterized", "dynamic-eval", "request-reaches-code-execution"}
 )
 
 
@@ -161,7 +161,8 @@ def verify_findings(
     """Run two-pass verification (cluster sampling, then individual + latent audit)."""
 
     root = repo.expanduser().resolve()
-    items = assign_clusters(list(findings))
+    items = [_dismiss_placeholder(root, item) for item in findings]
+    items = assign_clusters(items)
     dist = distribution(items)
     calls_before = ctx.model_calls
 
@@ -620,7 +621,35 @@ def run_verify(
         return VerifyResult(exit_code=exc.exit_code, message=str(exc))
 
 
+def _secretish(finding: Finding) -> bool:
+    text = f"{finding.rule_id} {finding.control_family} {finding.category} {finding.title}".lower()
+    return any(word in text for word in ("secret", "api key", "api_key", "apikey", "credential", "password", "token"))
+
+
+def _dismiss_placeholder(repo: Path, finding: Finding) -> Finding:
+    """Close a stand-in credential without a model call."""
+
+    if finding.verification is not None or not _secretish(finding):
+        return finding
+    lines = _read_lines(repo, finding.file)
+    line = ""
+    if lines and 1 <= finding.line <= len(lines):
+        line = lines[finding.line - 1]
+    elif finding.snippet:
+        line = finding.snippet
+    if not placeholder_credential(line):
+        return finding
+    record = VerificationRecord(
+        verdict="false_positive_pattern",
+        rationale="The cited line assigns a placeholder credential, not a live secret.",
+        evidence_refs=[VerificationRef(file=finding.file, line=finding.line, note="placeholder")],
+    )
+    return finding.model_copy(update={"verification": record})
+
+
 def _skip_cluster(repo: Path, item: Finding) -> bool:
+    if item.verification is not None and item.verification.verdict == "false_positive_pattern":
+        return True
     if item.rule_id == "dependency-vulnerable":
         return True
     if (item.role or path_role(item.file)) == "specimen":

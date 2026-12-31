@@ -22,7 +22,7 @@ from silentblue.models import (
 )
 from silentblue.paths import is_reparse_point, is_within
 from silentblue.scope import is_source_path
-from silentblue.rank import distinct_case_ids, prioritize
+from silentblue.rank import distinct_case_ids, order_for_report, prioritize
 from silentblue.confirm import confirm_status, line_hash
 from silentblue.roles import path_role
 from silentblue.scanledger import ledger_from_state
@@ -82,7 +82,8 @@ def build_report(
 
         findings = assign_clusters(findings)
     repo_root = Path(state.repo)
-    findings = [_present(finding, index, repo=repo_root) for index, finding in enumerate(findings, start=1)]
+    findings = [_present(finding, 0, repo=repo_root) for finding in findings]
+    findings = order_for_report(findings)
     metrics = _metrics(state, findings)
     if len(dropped) != metrics.dropped:
         metrics = metrics.model_copy(update={"dropped": len(dropped)})
@@ -127,7 +128,7 @@ def build_report(
     if hollow:
         tail += " This empty result is untrusted: no source was sent for review."
     if threat_state == "accepted":
-        tail += " Findings are ordered by the accepted threat model."
+        tail += " Findings stay in severity order, and files named by the accepted threat model come first within a severity."
     elif threat_state == "stale":
         tail += " The threat model acceptance no longer matches, so severity order is used."
     elif threat_state == "draft":

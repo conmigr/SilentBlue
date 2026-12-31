@@ -179,6 +179,18 @@ class Inventory:
         near = [f for f in found if (f.file.rsplit("/", 1)[0] if "/" in f.file else "") == folder]
         return near[0] if len(near) == 1 else None
 
+    def resolve_all(self, name: str, file: str, owner: str = "") -> list[Func]:
+        """Return every plausible callee when one method name has several implementations."""
+
+        found = self.resolve(name, file, owner)
+        if found is not None:
+            return [found]
+        short = name.strip().rsplit(".", 1)[-1]
+        matches = self.by_name.get(short) or []
+        if 1 < len(matches) <= 8:
+            return list(matches)
+        return []
+
     def line(self, file: str, number: int) -> str:
         src = self.sources.get(file)
         if src is None or not 1 <= number <= len(src.lines):

@@ -129,6 +129,7 @@ def ruleset_digest() -> str:
         "detectors.py",
         "entrypoints.py",
         "evidence.py",
+        "execution.py",
         "frameworks.py",
         "hardening.py",
         "languages.py",

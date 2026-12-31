@@ -22,6 +22,7 @@ from silentblue.evidence import (
     is_document,
     literal_masks,
     live_secret,
+    placeholder_credential,
     quote_only,
     sql_clusters,
 )
@@ -54,9 +55,19 @@ _GITHUB = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{2
 _SLACK = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
 _ASSIGNED_SECRET = re.compile(
     r"""(?ix)
-    \b(?:api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|access[_-]?token|
-    auth[_-]?token|password|passwd)\b
-    \s*[:=]\s*
+    ["']?
+    (?:
+        \b(?:api[_-]?key|apikey|api[_-]?secret|secret[_-]?key|access[_-]?token|
+        auth[_-]?token|password|passwd)\b
+        |
+        [A-Z][A-Z0-9_]*_(?:API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|TOKEN)
+    )
+    ["']?
+    (?:
+        \s*[:=]\s*
+        |
+        \s*\]\s*=\s*
+    )
     (['\"])([^'\"]{8,})\1
     """
 )
@@ -247,6 +258,7 @@ def detect(repo: Path, scope: ScopeResult) -> tuple[list[Finding], list[DroppedF
     narrowed = scope.model_copy(update={"files": canonical})
     findings.extend(offline_findings(root, narrowed))
     findings = _with_access(root, scope, findings, dropped)
+    findings = _with_execution(root, scope, findings)
     findings.sort(key=lambda finding: (finding.file, finding.line, finding.rule_id))
     return findings, dropped
 
@@ -270,6 +282,18 @@ def _with_access(
             continue
         kept.append(finding)
     return [*kept, *access_findings(result)]
+
+
+def _with_execution(root: Path, scope: ScopeResult, findings: list[Finding]) -> list[Finding]:
+    """Add request paths that reach code execution, and rate an open route as critical."""
+
+    from silentblue.access import analyze
+    from silentblue.execution import execution_findings, merge_execution, upgrade_exposed
+
+    paths = [item.path for item in scope.files]
+    extra = execution_findings(root, paths)
+    merged = merge_execution(findings, extra)
+    return upgrade_exposed(merged, analyze(root, paths))
 
 
 def deduplicate(
@@ -614,11 +638,23 @@ def _secret_finding(path: str, number: int, line: str) -> Finding | DroppedFindi
         return _secret_hit(path, number, line)
     assigned = _ASSIGNED_SECRET.search(line)
     if assigned is None:
+        if placeholder_credential(line):
+            return DroppedFinding(
+                rule_id="hardcoded-secret",
+                file=path,
+                line=number,
+                reason="fixture",
+            )
         if not (_AWS.search(line) or _PRIVATE_KEY.search(line) or _GITHUB.search(line) or _SLACK.search(line)):
             return None
         return _secret_hit(path, number, line)
     value = assigned.group(2).strip()
-    if _PLACEHOLDER.fullmatch(value) or _CONST_KEY_NAME.fullmatch(value) or fixture_secret(value):
+    if (
+        _PLACEHOLDER.fullmatch(value)
+        or _CONST_KEY_NAME.fullmatch(value)
+        or fixture_secret(value)
+        or placeholder_credential(line)
+    ):
         return DroppedFinding(
             rule_id="hardcoded-secret",
             file=path,

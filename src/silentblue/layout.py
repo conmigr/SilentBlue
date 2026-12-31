@@ -28,6 +28,7 @@ HELP_SHORT = """\
 /status     Where this session is
 /findings   The gaps, or /finding sam-1 for one
 /scan       Detect. /scan osv and /scan assess ask first
+/refresh    Rewrite the report with the current checks. No model calls
 /budget     Recommended ceilings; /budget apply this session
 /model      Draft or accept the threat model
 /report     The HTML, PDF, and JSON that were written
@@ -92,6 +93,7 @@ Commands
   /stop                 Stop the running scan after calls in flight; resume later
   /verify               Second-layer check of findings (uses model). Asks first
   /verify N             Verify with up to N calls
+  /refresh              Reapply the current checks to this report. No model calls
   /clean                Clear prior reports, cases, and checkpoints
   /deploy               Review deployment files. Asks first
 
@@ -101,6 +103,11 @@ How scan and rescan work
   long detect before you can act. That is not a full rescan.
   /scan runs detect again and can keep prior advisories when possible.
   /scan fresh throws away detect checkpoints and rebuilds from the tree.
+  /refresh rewrites the current report with this version's checks and layout.
+  It keeps model findings whose lines are still in the tree, drops stand-in
+  credentials, and makes no model calls. Use it after an upgrade when the
+  code did not change. A new assess on a new version does not carry the old
+  model findings, so that path is a full-cost review.
   Use a rescan when the code changed. If you only need deeper review of an
   existing report, prefer /verify or /scan assess osv — not another detect.
   Assess batches review units to the configured model until max_calls is hit.

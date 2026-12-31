@@ -44,7 +44,7 @@ _GROUPS: tuple[tuple[str, str, frozenset[str], str], ...] = (
     (
         "process",
         "Process execution",
-        frozenset({"shell-command", "shell-enabled", "dynamic-eval", "ldap-filter-assembled", "template-from-string", "header-from-request"}),
+        frozenset({"shell-command", "shell-enabled", "dynamic-eval", "request-reaches-code-execution", "ldap-filter-assembled", "template-from-string", "header-from-request"}),
         "Call programs with an argument list and do not evaluate assembled strings as code.",
     ),
     (
@@ -458,15 +458,13 @@ def apply_threat(
     model: ThreatModel | None,
     status: str,
 ) -> list[Finding]:
-    """Reorder only when the model is accepted. Every finding stays."""
+    """Attach notes when the model is accepted. Report order is applied later."""
 
     if model is None or status != "accepted":
         return findings
-    cited = model.cited_files()
-    ordered = sorted(findings, key=lambda finding: (0 if finding.file in cited else 1))
     return [
         finding.model_copy(update={"threat_note": model.note_for(finding)})
-        for finding in ordered
+        for finding in findings
     ]
 
 
