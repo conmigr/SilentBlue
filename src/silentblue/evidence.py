@@ -147,6 +147,27 @@ _WRAPPED_CONCEAL = re.compile(
     r"censored|sanitized|removed|stripped|classified|confidential)"
     r"[\s\*•●·∙◦▪▫#_.=\[\](){}<>\-]*$"
 )
+_SECRET_REFERENCE = re.compile(
+    r"(?ix)^(?:"
+    r"\$\{\{\s*(?:secrets|vars|env)(?:\.[A-Za-z_][\w.-]*|\[['\"][^'\"]+['\"]\])\s*\}\}|"
+    r"(?:secrets|vars|env)(?:\.[A-Za-z_][\w.-]*|\[['\"][^'\"]+['\"]\])|"
+    r"os\.(?:environ(?:\.get)?|getenv)\s*(?:\[\s*['\"][^'\"]+['\"]\s*\]|\(\s*['\"][^'\"]+['\"]\s*\))|"
+    r"process\.env(?:\.[A-Za-z_][\w]*|\[['\"][^'\"]+['\"]\])|"
+    r"ENV(?:\.fetch)?\s*(?:\[\s*['\"][^'\"]+['\"]\s*\]|\(\s*[:'\"][^'\"]+['\"]?\s*\))"
+    r")$"
+)
+_ASSIGN_RHS = re.compile(
+    r"""(?x)
+    [:=]\s*
+    (?:
+        (?P<quote>['"])(?P<quoted>[^'"]+)(?P=quote)
+        |
+        (?P<expr>\$\{\{.*?\}\})
+        |
+        (?P<bare>[^\s,#]+)
+    )
+    """
+)
 _DOC_EXT = {".md", ".markdown", ".mdx", ".mdown", ".rst", ".txt", ".adoc"}
 
 
@@ -210,7 +231,7 @@ def fixture_secret(value: str) -> bool:
     """True when an assigned secret is a fixture rather than a live credential."""
 
     text = value.strip()
-    if specimen_mark(text) or dummy_secret(text):
+    if specimen_mark(text) or dummy_secret(text) or secret_reference(text):
         return True
     core = unwrap_secret(text)
     if core and core != text and fixture_secret(core):
@@ -239,6 +260,8 @@ def placeholder_credential(line: str) -> bool:
         return False
     if default_password_assignment(line):
         return False
+    if reference_assignment(line):
+        return True
     if metric_token_name(line):
         return True
     if _CREDENTIAL_LINE.search(line) is None:
@@ -278,6 +301,38 @@ def unwrap_secret(value: str) -> str:
         previous = text
         text = _WRAP_EDGE.sub("", text).strip()
     return text
+
+
+def assigned_value(line: str) -> str:
+    """Return the right-hand value of the first assignment on the line."""
+
+    if not line:
+        return ""
+    match = _ASSIGN_RHS.search(line)
+    if match is None:
+        return ""
+    for name in ("quoted", "expr", "bare"):
+        value = match.group(name)
+        if value:
+            return value.strip()
+    return ""
+
+
+def secret_reference(value: str) -> bool:
+    """True when the assigned value is a secret-store or environment reference, not a literal."""
+
+    text = value.strip().strip("'\"")
+    return bool(text) and _SECRET_REFERENCE.fullmatch(text) is not None
+
+
+def reference_assignment(line: str) -> bool:
+    """True when the line assigns a secret-store or environment reference."""
+
+    if not line:
+        return False
+    if secret_reference(line.strip()):
+        return True
+    return secret_reference(assigned_value(line))
 
 
 def dummy_secret(value: str) -> bool:

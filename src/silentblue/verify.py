@@ -623,7 +623,21 @@ def run_verify(
 
 def _secretish(finding: Finding) -> bool:
     text = f"{finding.rule_id} {finding.control_family} {finding.category} {finding.title}".lower()
-    return any(word in text for word in ("secret", "api key", "api_key", "apikey", "credential", "password", "token"))
+    return any(
+        word in text
+        for word in (
+            "secret",
+            "api key",
+            "api_key",
+            "apikey",
+            "credential",
+            "password",
+            "token",
+            "webhook",
+            "url",
+            "endpoint",
+        )
+    )
 
 
 def _dismiss_placeholder(repo: Path, finding: Finding) -> Finding:
